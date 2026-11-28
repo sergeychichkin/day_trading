@@ -22,6 +22,8 @@ const exitNames = {same_day_close: "Same-day close", next_session_open: "Next-se
 const exitMarkers = {protective_stop: "Stop", same_day_close: "Day close", next_session_open: "Next open"};
 const stopName = source => source == null ? "Initial SL" : `Exit ${source}`;
 const exitName = trade => trade.exit_reason === "protective_stop" ? stopName(trade.stop_source) : exitNames[trade.exit_reason];
+const entryNumber = item => item.entry_number ?? 1;
+const entryLabel = item => `Entry ${entryNumber(item)}`;
 const STEP = 300;
 
 function chart(id, priceChart = false) {
@@ -162,7 +164,7 @@ function drawEvents(month, lastMonth) {
             const intradayAdjustment = adjustment && (adjustment.source ?? 3) === 3;
             const trigger = adjustment && scopedBars.get(adjustment.candle_time);
             const chartTime = intradayAdjustment && trigger ? adjustment.candle_time : event.time;
-            let detail = event.detail;
+            let detail = `${entryLabel(event)} · ${event.detail}`;
             if (adjustment) {
                 const triggerLabel = intradayAdjustment ? "Triggering candle" : "Triggering daily close";
                 detail += ` · ${triggerLabel} ${timestamp(adjustment.candle_time)} · Effective ${timestamp(adjustment.effective_time)}`;
@@ -312,7 +314,8 @@ function drawMonth(month, focusDay, focusTime, tradeWindow) {
         line(session.bars.filter(bar => bar.vwap != null).map(bar => ({time: bar.time, value: bar.vwap})), colors.vwap);
     }
     const markers = active.events.filter(event => event.action === "signal" && scopedBars.has(event.time - STEP))
-        .map(event => ({time: event.time - STEP, position: "aboveBar", shape: "circle", color: colors.upper, text: "Signal"}));
+        .map(event => ({time: event.time - STEP, position: "aboveBar", shape: "circle", color: colors.upper,
+            text: entryNumber(event) === 2 ? "Entry 2 signal" : "Signal"}));
     const position = active.open_position;
     const charts = position ? [...active.trades, {...position, date: position.entry_date}] : active.trades;
     for (const trade of charts) {
@@ -377,7 +380,8 @@ function jumpTrade(trade, exit) {
         ? ` · Cache coverage: ${index === 0 ? 0 : 1} of 1 prior, ${Math.min(after, tradeSessionsAfter)} of ${tradeSessionsAfter} following sessions`
         : "";
     jump(day, time, `${exit ? "Exit" : "Entry"}: ${timestamp(time)} · ${exitName(trade)}`
-        + (trade.ambiguous ? " · Ambiguous path: simulated entry then stop" : "") + shortfall, window, trade.date);
+        + ` · ${entryLabel(trade)}` + (trade.ambiguous ? " · Ambiguous path: simulated entry then stop" : "")
+        + shortfall, window, trade.date);
 }
 
 function button(label, click) {
@@ -395,6 +399,7 @@ let tradeSortDirection = 1;
 
 function tradeSortValue(trade, field) {
     if (field === "exit_reason") return exitName(trade);
+    if (field === "entry_number") return entryNumber(trade);
     return trade[field] ?? trade.prior_daily?.[field];
 }
 
@@ -433,7 +438,7 @@ function drawTradeLog() {
         const streak = daily.ema20_streak;
         const signalTime = trade.signal_date && trade.signal_date !== trade.date
             ? timestamp(trade.signal_time) : clockTime(trade.signal_time);
-        const row = addRow(body, [trade.date, signalTime, clockTime(trade.entry_time),
+        const row = addRow(body, [entryNumber(trade), trade.date, signalTime, clockTime(trade.entry_time),
             price(trade.entry_price), price(trade.initial_stop), timestamp(trade.exit_time), price(trade.exit_price),
             trade.holding_days ?? "—", trade.mfe_r.toFixed(2), trade.mae_r.toFixed(2), money(trade.pnl),
             exitName(trade),
@@ -441,11 +446,11 @@ function drawTradeLog() {
             daily.body_atr20_ratio?.toFixed(2) ?? "—", pct(daily.atr20_close_pct),
             "", money(trade.commission), money(trade.slippage), count.format(trade.shares),
         ]);
-        const pnl = row.cells[10];
+        const pnl = row.cells[11];
         if (trade.pnl > 0) pnl.classList.add("positive");
         if (trade.pnl < 0) pnl.classList.add("negative");
         row.addEventListener("click", () => jumpTrade(trade, false));
-        const controls = row.cells[16];
+        const controls = row.cells[17];
         controls.append(button("Show entry", () => jumpTrade(trade, false)), " ", button("Show exit", () => jumpTrade(trade, true)));
     }
 }
@@ -459,14 +464,23 @@ function drawOpenPosition() {
     const mark = `Unrealized P&L ${money(position.unrealized_pnl)} at ${price(position.mark_price)} on ${timestamp(position.mark_time)}`;
     const queuedStop = position.pending_stop == null ? "" : ` · Queued Exit 3 stop ${price(position.pending_stop)}`;
     const details = document.createElement("p");
-    details.textContent = `Open position · ${position.entry_date} ${clockTime(position.entry_time)} · ${count.format(position.shares)} shares`
+    details.textContent = `Open position · ${entryLabel(position)} · ${position.entry_date} ${clockTime(position.entry_time)} · ${count.format(position.shares)} shares`
         + ` at ${price(position.entry_price)} · Active stop ${price(position.active_stop)} (${stopName(position.active_stop_source)})${queuedStop} · ${mark}`;
     summary.append(details, button("Show open entry", () =>
-        jump(position.entry_date, position.entry_time, `Open entry · ${timestamp(position.entry_time)}`)));
+        jump(position.entry_date, position.entry_time, `Open entry · ${entryLabel(position)} · ${timestamp(position.entry_time)}`)));
 }
 
 function drawScenario() {
     active = data.scenarios.find(item => item.id === get("scenario").value) ?? data.scenarios[0];
+    const entry2Active = active.entry_numbers?.includes(2);
+    const secondWindow = entry2Active ? ` · Entry 2 bull window ${entry2.start_time}–${entry2.end_time} ET`
+        + ` · Volume Ratio > ${entry2.min_volume_ratio}×` : "";
+    get("parameters").textContent = `${c.start} through ${c.end} · Entry 1 bull window ${entry.entry1_start_time}–${entry.entry1_end_time} ET`
+        + secondWindow + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
+    get("execution").textContent = entry1Execution + (entry2Active
+        ? `Entry 2 uses the session high plus ${entry2.entry_atr_buffer} × ATR(20) for the buy stop and the session low minus ${entry2.stop_atr_buffer} × ATR(20) for the initial stop, both set at the bear close. `
+            + "Entry 1 wins if both entries qualify on the same bear candle. " : "") + orderExecution
+        + (active.id === "trailing_stop" ? exit3Summary + dailyExitSummary : "");
     const stats = active.stats;
     get("ending-equity").textContent = money(stats.ending_equity);
     get("net-pnl").textContent = money(stats.net_pnl);
@@ -489,7 +503,7 @@ function drawScenario() {
     drawOpenPosition();
     const pending = active.pending_entry;
     get("pending-entry").textContent = pending
-        ? `Pending buy stop at cutoff · ${price(pending.trigger)} · Expires ${timestamp(pending.expiry_time)} ET` : "";
+        ? `Pending buy stop at cutoff · ${entryLabel(pending)} · ${price(pending.trigger)} · Expires ${timestamp(pending.expiry_time)} ET` : "";
     const picker = get("month");
     const previous = picker.value;
     const months = Object.keys(data.months).filter(month => scenarioSessions(month).length);
@@ -506,10 +520,8 @@ for (const item of data.scenarios) {
     ]);
 }
 get("ticker").textContent = data.ticker;
-const {entry, account} = data.settings;
+const {entry, entry2, account} = data.settings;
 const c = data.coverage;
-get("parameters").textContent = `${c.start} through ${c.end} · Bull signal window ${entry.entry1_start_time}–${entry.entry1_end_time} ET`
-    + ` · One setup per day · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
 get("coverage").textContent = `${count.format(c.signal_sessions)} signal sessions · ${count.format(c.signal_bars)} signal bars`
     + ` · ${count.format(c.warmup_bars)} ATR warmup bars · Published cache ${c.cache_start} through ${c.cache_end}`
     + ` · ${count.format(c.fingerprinted_bars)} fingerprinted bars`
@@ -523,15 +535,16 @@ if (data.settings.trailing_stop) {
         : ` Exit 3 can raise the stop once per NYSE session from the 09:45 ET candle, during holding days 3–${exit3LastDay}.`
             + " The raise takes effect on the next regular bar.";
 }
-get("execution").textContent = `After a bull close above daily Upper, VWAP must confirm and still be above Upper at the first eligible bear close. `
+const entry1Execution = "After a bull close above daily Upper, VWAP must confirm and still be above Upper at the first eligible bear close. "
     + `The buy stop uses the session high through that candle plus ${entry.entry_atr_buffer} × ATR(20). `
-    + "Initial stop uses the signal session's daily Lower rounded down to the configured tick. "
-    + "The cyan buy-stop line runs from submission to fill or expiry. Orders activate on the next regular-session bar and expire at 09:35 ET the next NYSE session. Slippage is at least "
+    + "Initial stop uses the signal session's daily Lower rounded down to the configured tick. ";
+const orderExecution = "Entries require a flat account with no working order. The cyan buy-stop line runs from submission to fill or expiry. "
+    + "Orders activate on the next regular-session bar and expire at 09:35 ET the next NYSE session. Slippage is at least "
     + `$${data.settings.account_exact?.slippage_floor ?? account.slippage_floor} or ${account.slippage_bps} bp per fill. `
     + "Ambiguous five-minute paths assume entry then stop. "
-    + "Gaps, costs and slippage can raise losses above the sizing budget."
-    + exit3Summary
-    + (data.settings.exit4 || data.settings.exit5 ? " Enabled daily exit rules use completed daily bars. A higher stop can take effect at the next NYSE open." : "");
+    + "Gaps, costs and slippage can raise losses above the sizing budget.";
+const dailyExitSummary = data.settings.exit4 || data.settings.exit5
+    ? " Enabled daily exit rules use completed daily bars. A higher stop can take effect at the next NYSE open." : "";
 get("provenance").textContent = JSON.stringify({settings: data.settings, fingerprints: data.fingerprints, coverage: c}, null, 2);
 benchmark.setData(data.benchmark);
 get("scenario").addEventListener("change", drawScenario);

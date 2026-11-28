@@ -1,6 +1,6 @@
 # Five-minute equity backtester
 
-Run Entry 1 and its exits against verified local five-minute and daily data for a US-listed stock or ETF. Open the generated standalone HTML for the chart, executed trades, and order audit.
+Run Entries 1 and 2 with a shared protective stop against verified local five-minute and daily data for a US-listed stock or ETF. Open the standalone HTML for the chart, Executed Trades Log and order audit. The first trade-log column, **Entry**, shows the entry number.
 
 ## Setup on Windows
 
@@ -13,7 +13,7 @@ python -m venv .venv
 
 ## Run the replay
 
-The included [SPY config](config/SPY.toml) uses the installed SPY caches. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default `output/<TICKER>_5m_entry1_<start>_<end>.html`.
+The included [SPY config](config/SPY.toml) enables both entries and uses the installed SPY caches. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default `output/<TICKER>_5m_entry1_entry2_<start>_<end>.html` for a combined run or `output/<TICKER>_5m_entry1_<start>_<end>.html` for an Entry 1-only run.
 
 ```powershell
 .\.venv\Scripts\python.exe -m equity_backtest.backtest_5m --config config/SPY.toml
@@ -42,6 +42,14 @@ Moving `--start` into an existing trade's dates starts a fresh replay.
 3. The buy stop becomes eligible on the next regular-session bar and expires at 9:35 a.m. New York time the next NYSE session. The next session's 9:30 candle can fill it. The report's cyan buy-stop line ends at the fill candle or expiry. An order still active at the replay cutoff is shown as pending.
 
 Set `entry1_start_time`, `entry1_end_time` and `entry_atr_buffer` under `[entry1]` in the symbol config. The window uses five-minute candle start times in New York and applies to the breakout. TOML accepts `"09:30"` and `09:30:00`.
+
+### Entry 2
+
+1. A bull candle whose start is within the inclusive 10:30 a.m.–2:30 p.m. ET window starts the setup when its Volume Ratio is strictly above 5. The ratio divides the candle's volume by the 20-bar volume SMA including that candle, using the same SMA as the chart. A missing or zero SMA prevents a signal.
+2. Wait for the first bear candle later in the same regular session. It can come after the bull window. At its close, fix the buy stop at the session high so far plus 0.25 times that candle's five-minute ATR(20), rounded up to the tick. Fix the initial stop at the session low so far minus 0.25 times the same ATR, rounded down to the tick.
+3. Use Entry 1's position sizing, next-bar activation and 9:35 a.m. ET expiry the next NYSE session. Manage the position with the shared Exits 3–5. Set `enabled`, `start_time`, `end_time`, `min_volume_ratio`, `entry_atr_buffer` and `stop_atr_buffer` under `[entry2]`. A config without `[entry2]` uses Entry 1 only, as do the optional same-day-close and next-session-open comparisons.
+
+Both entries require a flat account with no working entry order. The first valid submission gets the order. Entry 1 wins if both qualify on the same bear candle. When the account is free again, a later eligible bull candle can start a fresh setup. The candle that closes a position or rejects a working order is ineligible.
 
 ### Shared stop for Exits 3–5
 

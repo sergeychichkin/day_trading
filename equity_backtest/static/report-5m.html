@@ -24,7 +24,7 @@
 <body>
 <main>
 <header>
-    <h1>Five-Minute Entry 1 Backtest <span id="ticker"></span></h1>
+    <h1>{{HEADING}} <span id="ticker"></span></h1>
     <p id="parameters"></p>
 </header>
 <section aria-labelledby="summary-heading">
@@ -71,7 +71,7 @@
     <p class="muted">Daily values use the NYSE session before the signal. EMA20 streak counts consecutive green (+) or red (−) days.
         Body is |close − open|. ATR20 uses Wilder smoothing.</p>
     <div class="scroll"><table id="trades">
-        <thead><tr><th data-sort="date">Entry<br> session</th><th data-sort="signal_time">Signal<br> candle</th>
+        <thead><tr><th data-sort="entry_number">Entry</th><th data-sort="date">Entry<br> session</th><th data-sort="signal_time">Signal<br> candle</th>
             <th data-sort="entry_time">Entry<br> time</th><th data-sort="entry_price">Entry<br> fill</th>
             <th data-sort="initial_stop">Initial<br> stop</th><th data-sort="exit_time">Exit<br> time</th><th data-sort="exit_price">Exit<br> fill</th>
             <th data-sort="holding_days" title="NYSE trading sessions including entry and exit">Days</th>

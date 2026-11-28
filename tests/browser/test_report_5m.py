@@ -105,7 +105,7 @@ def test_report_draws_buy_stop_through_overnight_fill_or_expiration(page, replay
     assert {("Signal", before.open_utc + 600), ("Buy", after.open_utc)} <= {
         (marker["text"], marker["time"]) for marker in page.evaluate("spyMarkers")
     }
-    expect(page.locator("#trades tbody tr").first.locator("td").nth(1)).to_contain_text("Nov 28, 2025")
+    expect(page.locator("#trades tbody tr").first.locator("td").nth(2)).to_contain_text("Nov 28, 2025")
     page.locator("#scenario").select_option("next_session_open")
     points, = order_points()
     assert points[-1]["time"] == after.open_utc + 300
@@ -158,9 +158,9 @@ def test_report_switches_exit_modes_and_charts_trade_and_tail_exit(page, replay_
     expect(page.locator("#month option")).to_have_text(["2025-11"])
     expect(page.locator("#execution")).to_contain_text("$0.005")
     expect(page.locator("#execution")).to_contain_text("Initial stop uses the signal session's daily Lower")
-    expect(page.locator("#trades tbody td").nth(4)).to_have_text("98.00")
-    expect(page.locator("#trades th").nth(7)).to_have_text("Days")
-    expect(page.locator("#trades tbody td").nth(7)).to_have_text("1")
+    expect(page.locator("#trades tbody td").nth(5)).to_have_text("98.00")
+    expect(page.locator("#trades th").nth(8)).to_have_text("Days")
+    expect(page.locator("#trades tbody td").nth(8)).to_have_text("1")
     expect(page.locator("#trades th button").first).to_have_css("cursor", "pointer")
     expect(page.get_by_role("columnheader", name="Bear candle")).to_have_count(0)
     expect(page.locator("#trades .negative")).to_have_css("color", "rgb(255, 138, 138)")
@@ -171,7 +171,7 @@ def test_report_switches_exit_modes_and_charts_trade_and_tail_exit(page, replay_
     assert expected_equity[0] != expected_equity[1]
     expect(page.locator("#ending-equity")).to_have_text(f"${expected_equity[0]:,.2f}")
     page.locator("#scenario").select_option("next_session_open")
-    expect(page.locator("#trades tbody td").nth(7)).to_have_text("2")
+    expect(page.locator("#trades tbody td").nth(8)).to_have_text("2")
     expect(page.locator("#ending-equity")).to_have_text(f"${expected_equity[1]:,.2f}")
     expect(page.locator("#trades .positive")).to_have_css("color", "rgb(88, 218, 186)")
     page.get_by_role("button", name="Show entry").press("Enter")
@@ -216,22 +216,34 @@ def test_trade_log_sorts_numbers_text_dates_and_missing_values(page, replay_file
     _, _, config = replay_files
     first, last = "2025-11-26", "2025-11-28"
     data = run(load_settings(config), date.fromisoformat(first), date.fromisoformat(last))
-    trades = data["scenarios"][0]["trades"]
-    trades[0].update(pnl=100, exit_reason="same_day_close", prior_daily=None, holding_days=10)
+    active = data["scenarios"][0]
+    active["entry_numbers"] = [1, 2]
+    active["events"][0]["entry_number"] = 2
+    active["pending_entry"] = {"entry_number": 2, "trigger": 105, "expiry_time": active["events"][-1]["time"]}
+    data["settings"]["entry2"]["enabled"] = True
+    trades = active["trades"]
+    trades[0].update(entry_number=2, pnl=100, exit_reason="same_day_close", prior_daily=None, holding_days=10)
     trades[1].update(pnl=20, exit_reason="protective_stop", prior_daily={"ema20_streak": -5})
+    trades[1].pop("entry_number")
     output = tmp_path / "sortable.html"
     write_report(output, data)
     page.goto(output.as_uri())
     log = page.locator("#trades")
     headings = log.locator("th").all_text_contents()
-    assert headings[10:12] == ["Net P&L", "Exit reason"]
+    assert headings[0] == "Entry"
+    assert headings[11:13] == ["Net P&L", "Exit reason"]
     assert headings[-4:] == ["Chart", "Commission", "Slippage", "Shares"]
-    expect(log.locator("th button")).to_have_count(20)
+    expect(log.locator("th button")).to_have_count(21)
     expect(log.get_by_role("columnheader", name="Daily ATR20 / Close (%)").locator("button br")).to_have_count(1)
-    sessions = log.locator("tbody td:first-child")
+    expect(log.locator("tbody td:first-child")).to_have_text(["2", "1"])
+    expect(page.locator("#parameters")).to_contain_text("Entry 2")
+    expect(page.locator("#pending-entry")).to_contain_text("Entry 2")
+    expect(page.get_by_role("row").filter(has_text="Bull closed above the daily upper level").first).to_contain_text("Entry 2")
+    sessions = log.locator("tbody td:nth-child(2)")
     expect(sessions).to_have_text([first, last])
 
     for name, ascending, descending in (
+        ("Entry", [last, first], [first, last]),
         ("Net P&L", [last, first], [first, last]),
         ("Days", [last, first], [first, last]),
         ("Exit reason", [last, first], [first, last]),
@@ -251,6 +263,7 @@ def test_trade_log_sorts_numbers_text_dates_and_missing_values(page, replay_file
     log.get_by_role("button", name="Show entry", exact=True).first.click()
     expect(page.locator("#selected-trade")).to_contain_text("Nov 28, 2025")
     page.locator("#scenario").select_option("next_session_open")
+    expect(page.locator("#parameters")).not_to_contain_text("Entry 2")
     expect(sessions).to_have_text([last, first])
 
 
@@ -280,7 +293,7 @@ def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files,
     capture_price(page)
     page.goto(output.as_uri())
     page.locator("#scenario").select_option("next_session_open")
-    assert page.locator("#trades tbody td").all_text_contents()[12:16] == ["+1", "1.25", "0.50", "1.75%"]
+    assert page.locator("#trades tbody td").all_text_contents()[13:17] == ["+1", "1.25", "0.50", "1.75%"]
     prior, _ = sessions(date(2025, 11, 26), friday)
     for control, left, right in [("Show entry", prior, following[-2]), ("Show exit", sessions(friday, friday)[0], following[-1])]:
         page.get_by_role("button", name=control).click()
@@ -305,7 +318,7 @@ def test_report_handles_no_trades(page, replay_files, tmp_path):
     write_report(output, run(load_settings(config), day, day))
     page.goto(output.as_uri())
     expect(page.locator("#trades")).to_contain_text("No trades for this exit scenario")
-    expect(page.locator("#trades tbody td")).to_have_attribute("colspan", "20")
+    expect(page.locator("#trades tbody td")).to_have_attribute("colspan", "21")
     expect(page.locator("#ending-equity")).to_have_text("$100,000.00")
     expect(page.locator("#scenarios tbody tr").first.get_by_role("cell", name="—", exact=True)).to_have_count(2)
 
@@ -478,8 +491,9 @@ def test_report_exit3_stop_lines_log_and_open_position(page, replay_files, tmp_p
         db.executemany("UPDATE bars SET open=?,high=?,low=?,close=? WHERE time=?", [
             (99.9, 100.8, 99.8, 100.6, monday.open_utc + 900),
             (97, 105, 96, 104, monday.open_utc + 1200),
-            (104, 105, 99, 101, monday.open_utc + 1500),
-            (107, 108, 100, 107, monday.open_utc + 1800),
+            (101, 105, 99, 104, monday.open_utc + 1500),
+            (107, 108, 100, 106, monday.open_utc + 1800),
+            (109, 110, 100, 107, monday.open_utc + 2100),
         ])
     daily_data = json.loads(daily.read_bytes())
     daily_data["bars"][2].update(open=101, lower=100.9)
@@ -489,6 +503,7 @@ def test_report_exit3_stop_lines_log_and_open_position(page, replay_files, tmp_p
     payload = run(settings, date(2025, 11, 26), monday.date)
     scenario, = payload["scenarios"]
     trade, = scenario["trades"]
+    assert scenario["open_position"]["signal_time"] == monday.open_utc + 1500
     output = tmp_path / "exit3.html"
     write_report(output, payload)
     capture_price(page)
@@ -498,11 +513,11 @@ def test_report_exit3_stop_lines_log_and_open_position(page, replay_files, tmp_p
     assert {"MFE (R)", "MAE (R)"}.issubset(headings)
     assert not {"Trigger", "Adverse gap vs. trigger/stop", "Ambiguous"}.intersection(headings)
     cells = page.locator("#trades tbody td").all_text_contents()
-    assert cells[0] == "2025-11-26"
-    assert cells[1:3] == ["09:40", "09:50"]
-    assert "Dec 1, 2025" in cells[5]
-    assert cells[7:10] == ["3", f"{trade['mfe_r']:.2f}", f"{trade['mae_r']:.2f}"]
-    assert cells[11] == "Exit 3"
+    assert cells[:2] == ["1", "2025-11-26"]
+    assert cells[2:4] == ["09:40", "09:50"]
+    assert "Dec 1, 2025" in cells[6]
+    assert cells[8:11] == ["3", f"{trade['mfe_r']:.2f}", f"{trade['mae_r']:.2f}"]
+    assert cells[12] == "Exit 3"
     expect(page.locator("#event-month")).to_contain_text("2025-11 through 2025-12")
     row = page.locator("#orders tbody tr").filter(has_text="Exit 3 raised stop")
     expect(row).to_have_count(1)
@@ -532,6 +547,7 @@ def test_report_sorts_stop_sources_and_marks_daily_raise_at_effective_open(page,
     payload = run(load_settings(config))
     payload["settings"].update(trailing_stop=True, exit3_max_holding_days=2)
     case = payload["scenarios"][0]
+    case["id"] = "trailing_stop"
     friday, monday = payload["months"]["2025-11"][-1], payload["months"]["2025-12"][0]
     adjustment = {"candle_time": friday["close_utc"], "effective_time": monday["open_utc"],
                   "old_stop": 98, "new_stop": 100.23, "prior_session_count": 0, "source": 4}
@@ -550,7 +566,7 @@ def test_report_sorts_stop_sources_and_marks_daily_raise_at_effective_open(page,
     expect(page.locator("#execution")).to_contain_text("Exit 3 has no eligible holding days")
     page.locator("#month").select_option("2025-11")
     log = page.locator("#trades")
-    reasons = log.locator("tbody td:nth-child(12)")
+    reasons = log.locator("tbody td:nth-child(13)")
     expect(reasons).to_have_text(["Exit 5", "Exit 3", "Initial SL", "Exit 4"])
     log.get_by_role("button", name="Exit reason").press("Enter")
     expect(reasons).to_have_text(["Exit 3", "Exit 4", "Exit 5", "Initial SL"])

@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 
 STATIC = Path(__file__).with_name("static")
 CHART_LIBRARY = STATIC / "vendor" / "lightweight-charts.js"
-TOKENS = re.compile(r"\{\{(TITLE|CSS|PAYLOAD|LIBRARY|SCRIPT)\}\}")
+TOKENS = re.compile(r"\{\{(TITLE|HEADING|CSS|PAYLOAD|LIBRARY|SCRIPT)\}\}")
 
 
 def _validate_windows_output_name(path) -> None:
@@ -24,8 +24,11 @@ def _validate_windows_output_name(path) -> None:
 def write_report(path: Path, data: dict, *, replace_existing: bool = False) -> None:
     if os.name == "nt":
         _validate_windows_output_name(path)
+    combined = any(2 in case.get("entry_numbers", ()) for case in data["scenarios"])
+    heading = "Five-Minute Entries 1 and 2 Backtest" if combined else "Five-Minute Entry 1 Backtest"
     values = {
-        "TITLE": html.escape(f'{data["ticker"]} Five-Minute Entry 1 Backtest'),
+        "TITLE": html.escape(f'{data["ticker"]} {heading}'),
+        "HEADING": heading,
         "CSS": (STATIC / "report-5m.css").read_text(encoding="utf-8-sig"),
         "LIBRARY": CHART_LIBRARY.read_text(encoding="utf-8-sig"),
         "SCRIPT": (STATIC / "report-5m.js").read_text(encoding="utf-8-sig"),

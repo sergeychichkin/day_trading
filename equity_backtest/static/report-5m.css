@@ -16,6 +16,7 @@ p, footer { color: #9fb1c8; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 th, td { padding: 9px 11px; border-bottom: 1px solid #273347; text-align: right; white-space: nowrap; }
 th:nth-child(-n+2), td:nth-child(-n+2) { text-align: left; }
+#trades :is(th, td):nth-child(3) { text-align: left; }
 th, .muted { color: #a9bad0; font-size: 12px; }
 #trades th, #trades tbody tr { cursor: pointer; }
 #trades tbody tr:hover, #trades tbody tr[aria-selected="true"] { background: #1c3046; }

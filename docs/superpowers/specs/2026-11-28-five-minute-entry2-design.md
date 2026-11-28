@@ -25,7 +25,7 @@ Add a high-volume breakout setup to the managed-stop replay. Entry 1 and Entry 2
 ## Configuration, report and docs
 
 - Add an opt-in `[entry2]` section with `enabled`, `start_time`, `end_time`, `min_volume_ratio`, `entry_atr_buffer` and `stop_atr_buffer`. The shipped SPY config enables Entry 2 with the stated defaults. Existing configs without the section continue to run Entry 1 alone.
-- In combined reports, show the enabled entries and their effective settings. Carry the entry label through the order audit, executed trades, and any open position or pending order shown at cutoff. Keep chart navigation and the volume-ratio legend. Give combined default output files their own name so they can coexist with Entry 1 reports.
+- In combined reports, show the enabled entries and their effective settings. Carry the entry label through the order audit and any open position or pending order shown at cutoff. Put a sortable **Entry** column first in the Executed Trades Log and show the entry number, `1` or `2`, in each row. Keep chart navigation and the volume-ratio legend. Give combined default output files their own name so they can coexist with Entry 1 reports.
 - Update the README with both entry rules, settings, order expiry, shared-account priority, and the combined report command and output naming. Keep the replay offline on the current branch.
 
 ## Verification
