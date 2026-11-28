@@ -181,6 +181,25 @@ def test_runner_entry2_uses_chart_sma_and_managed_exits(runner, replay_files):
     assert (trade["entry_number"], trade["exit_reason"]) == (2, "protective_stop")
 
 
+def test_runner_entry2_excludes_fractional_volume_at_exact_threshold(runner, replay_files):
+    store, _, config = replay_files
+    friday = date(2025, 11, 28)
+    session, = sessions(friday, friday)
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET volume=1 WHERE date=?", (str(friday),))
+        db.execute("UPDATE bars SET volume=64.32 WHERE time=?", (session.open_utc + 19 * 300,))
+        db.execute("UPDATE bars SET open=100,high=103,close=102,volume=27.44 WHERE time=?",
+                   (session.open_utc + 20 * 300,))
+        db.execute("UPDATE bars SET open=102,high=103,close=100 WHERE time=?", (session.open_utc + 21 * 300,))
+    config.write_text(config.read_text() + '[entry1]\nentry1_start_time="15:55"\nentry1_end_time="15:55"\n'
+                      '[entry2]\nenabled=true\n', encoding="utf-8")
+    settings = replace(runner.load_settings(config), trailing_stop=True)
+    payload = runner.run(settings, friday, friday)
+    case = next(case for case in payload["scenarios"] if case["id"] == "trailing_stop")
+    assert not any(event["entry_number"] == 2 for event in case["events"])
+    assert payload["months"]["2025-11"][0]["bars"][20]["volume_sma_20"] == 5.488
+
+
 def test_legacy_order_lifetime_loads_with_notice(runner, replay_files):
     _, _, config = replay_files
     with config.open("a", encoding="utf-8") as stream:

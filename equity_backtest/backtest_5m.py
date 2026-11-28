@@ -410,16 +410,17 @@ def _stats(case, starting):
 
 def _chart_bars(bars, atrs, volume_averages):
     return [{**asdict(bar), "vwap": float(weighted / volume) if volume else None,
-             "atr": atr, "volume_sma_20": average}
+             "atr": atr, "volume_sma_20": float(average) if average is not None else None}
             for bar, (weighted, volume), atr, average in zip(bars, session_vwap_totals(bars), atrs,
                                                            volume_averages, strict=True)]
 
 
-def _volume_averages(bars, volumes):
+def _volume_averages(bars, volumes: deque[Decimal]) -> list[Decimal | None]:
+    # Keep the SMA in decimal for Entry 2's strict threshold comparison.
     averages = []
     for bar in bars:
-        volumes.append(bar.volume)
-        averages.append(math.fsum(volumes) / 20 if len(volumes) == 20 else None)
+        volumes.append(Decimal(str(bar.volume)))
+        averages.append(sum(volumes) / 20 if len(volumes) == 20 else None)
     return averages
 
 
@@ -558,7 +559,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         roles.append("prior_open_check")
                     seed = prior_bars[-(volumes.maxlen - 1):] if seed_volume else []
                     if seed:
-                        volumes.extend(bar.volume for bar in seed)
+                        volumes.extend(Decimal(str(bar.volume)) for bar in seed)
                         roles.append("volume_sma_seed")
                     _fingerprint_bars(digest, prior_bars)
                     retained_inputs.append({"date": day, "bars": len(prior_bars), "roles": roles,

@@ -224,14 +224,13 @@ def _prepare_entry(number, signal, bar, atr, session_high, session_low, session_
     trigger = order_price(session_high + rules.entry_atr_buffer * atr, account.tick_size, up=True)
     if number == 1 and session_lower is None:
         return reject("daily_lower_unavailable", "Signal session daily Lower is unavailable", trigger)
-    tick = Fraction(str(account.tick_size))
     if number == 1:
-        raw_stop = Fraction(str(session_lower)) if math.isfinite(session_lower) else None
+        tick = Fraction(str(account.tick_size))
+        stop = float((Fraction(str(session_lower)) // tick) * tick) if math.isfinite(session_lower) else None
         stop_label = "Daily Lower"
     else:
-        raw_stop = Fraction(str(session_low)) - Fraction(str(atr)) * Fraction(str(rules.stop_atr_buffer))
+        stop = order_price(session_low - rules.stop_atr_buffer * atr, account.tick_size, up=False)
         stop_label = "Session low minus the ATR buffer"
-    stop = float((raw_stop // tick) * tick) if raw_stop is not None else None
     if stop is None or not 0 < stop < trigger:
         return reject("invalid_stop", f"{stop_label} must round to a positive stop below the trigger", trigger, stop)
     shares, budget = _size(trigger, stop, equity, account)
@@ -256,7 +255,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                next_bar_open: int | None = None, pending_entry: PendingEntry | None = None,
                holding_day: int | None = None, exit3_enabled: bool = True, exit3_max_holding_days: int = 9,
                opening_stop_candidates: tuple[StopCandidate, ...] = (),
-               entry2: Entry2Settings | None = None, volume_averages: Sequence[float | None] | None = None,
+               entry2: Entry2Settings | None = None, volume_averages: Sequence[float | Decimal | None] | None = None,
                blocked_through: int | None = None) -> DayResult:
     events: list[OrderEvent] = []
     trades: list[Trade] = []
@@ -324,6 +323,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         return result("cash_unavailable")
 
     daily_upper = _decimal(upper) if upper is not None else None
+    minimum_ratio = _decimal(entry2.min_volume_ratio) if entry2 is not None else None
     signal1 = signal2 = None
     confirmed = False
     entry1_done = upper is None
@@ -348,7 +348,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
 
         if entry2 is not None and signal2 is None and entry2.start_time <= local <= entry2.end_time and bar.close > bar.open:
             average = volume_averages[index]
-            if average is not None and average > 0 and bar.volume / average > entry2.min_volume_ratio:
+            if average is not None and average > 0 and _decimal(bar.volume) > minimum_ratio * _decimal(average):
                 signal2 = bar.time
                 events.append(OrderEvent(bar.time + STEP, "signal", "Bull exceeded the Volume Ratio threshold",
                                          entry_number=2))

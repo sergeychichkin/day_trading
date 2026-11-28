@@ -282,6 +282,19 @@ def test_entry2_order_uses_bear_close_range_and_atr(replay):
     assert order.activation_time == order.bear_time + 300
 
 
+def test_entry2_initial_stop_respects_exact_tick_with_wilder_atr(replay):
+    from equity_backtest.execution import WilderATR
+
+    _, bars = tape()
+    prices = dict.fromkeys(range(len(bars)), (100.02, 100.04, 100.0, 100.02))
+    prices[20] = (100.01, 100.04, 100.0, 100.03)
+    prices[21] = (100.03, 100.04, 100.0, 100.01)
+    _, bars = tape(prices)
+    indicator = WilderATR(20)
+    result = entry2_day(replay, prices, {20: 15}, atrs=[indicator.update(bar) for bar in bars])
+    assert (result.pending_entry.trigger, result.pending_entry.stop) == (100.05, 99.99)
+
+
 @pytest.mark.parametrize(("vwap", "lower", "winner"), [(103, 98, 1), (100, 98, 2), (103, None, 2)])
 def test_entry_priority_and_fresh_setups(replay, vwap, lower, winner):
     day = date(2025, 11, 26)
