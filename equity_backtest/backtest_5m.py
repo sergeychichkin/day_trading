@@ -1,4 +1,4 @@
-"""Replay five-minute Entry 1 against verified local US equity history."""
+"""Replay five-minute entries against verified local US equity history."""
 
 import argparse
 import hashlib
@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
-from .replay_5m import AccountSettings, EntrySettings, StopCandidate, replay_day, session_vwap_totals
+from .replay_5m import AccountSettings, Entry2Settings, EntrySettings, StopCandidate, replay_day, session_vwap_totals
 from .report_5m import _validate_windows_output_name
 from .snapshot import SQLITE_SIDECARS, read_snapshot
 from .history_5m import BAR_FIELDS, STEP, FiveMinuteBar, expected_times, normalize_bar, publication, sessions
@@ -61,6 +61,11 @@ class BacktestSettings:
     exit4_settings: DailyStopSettings = DailyStopSettings()
     exit5_settings: DailyStopSettings = DailyStopSettings()
     contract_id: int | None = None
+    entry2: Entry2Settings = Entry2Settings()
+
+    @property
+    def managed_entry2(self) -> bool:
+        return self.entry2.enabled and (self.trailing_stop or self.exit4 or self.exit5)
 
 
 def _table(config, name, allowed):
@@ -82,23 +87,45 @@ def _numeric(value, key):
     return number
 
 
-def _settings_entry(values):
-    for key in ("entry1_start_time", "entry1_end_time"):
+def _parse_entry_times(values, keys):
+    for key in keys:
         if key in values and not isinstance(values[key], time):
             try:
                 values[key] = time.fromisoformat(values[key])
             except (ValueError, TypeError) as exc:
                 raise ValueError(f"{key} must be a five-minute New York candle time.") from exc
+
+
+def _validate_entry_window(start, end):
+    if any(t.tzinfo is not None or t.second or t.microsecond or t.minute % 5 for t in (start, end)):
+        raise ValueError("Use five-minute New York candle times without seconds or a time-zone offset.")
+    if not time(9, 30) <= start <= end <= time(15, 55):
+        raise ValueError("Entry window must be ordered and inside the 09:30–15:55 regular candle starts.")
+
+
+def _settings_entry(values):
+    _parse_entry_times(values, ("entry1_start_time", "entry1_end_time"))
     if "entry_atr_buffer" in values:
         values["entry_atr_buffer"] = _numeric(values["entry_atr_buffer"], "entry_atr_buffer")
         if values["entry_atr_buffer"] < 0:
             raise ValueError("entry_atr_buffer cannot be negative.")
     entry = EntrySettings(**values)
-    start, end = entry.entry1_start_time, entry.entry1_end_time
-    if any(t.tzinfo is not None or t.second or t.microsecond or t.minute % 5 for t in (start, end)):
-        raise ValueError("Use five-minute New York candle times without seconds or a time-zone offset.")
-    if not time(9, 30) <= start <= end <= time(15, 55):
-        raise ValueError("Entry window must be ordered and inside the 09:30–15:55 regular candle starts.")
+    _validate_entry_window(entry.entry1_start_time, entry.entry1_end_time)
+    return entry
+
+
+def _settings_entry2(data):
+    values = _table(data, "entry2", [field.name for field in fields(Entry2Settings)])
+    _parse_entry_times(values, ("start_time", "end_time"))
+    for key in ("min_volume_ratio", "entry_atr_buffer", "stop_atr_buffer"):
+        if key in values:
+            values[key] = _numeric(values[key], f"entry2.{key}")
+            if values[key] < 0:
+                raise ValueError(f"entry2.{key} cannot be negative.")
+    entry = Entry2Settings(**values)
+    if type(entry.enabled) is not bool:
+        raise ValueError("entry2.enabled must be a boolean.")
+    _validate_entry_window(entry.start_time, entry.end_time)
     return entry
 
 
@@ -137,7 +164,7 @@ def load_settings(path: Path) -> BacktestSettings:
     with path.open("rb") as file:
         data = tomllib.load(file, parse_float=Decimal)
     if set(data) - {"ticker", "contract_id", "intraday_cache", "daily_cache", "entry1", "account", "exits", "chart",
-                    "exit3", "exit4", "exit5"}:
+                    "entry2", "exit3", "exit4", "exit5"}:
         raise ValueError("Five-minute settings contain an unknown top-level key.")
     ticker = _ticker(data.get("ticker"))
     contract_id = _contract_id(ticker, data.get("contract_id"))
@@ -179,6 +206,7 @@ def load_settings(path: Path) -> BacktestSettings:
         raise ValueError("Enable at least one exit with boolean settings.")
     exit3 = _table(data, "exit3", ["max_holding_days"])
     return BacktestSettings(ticker, *inputs, entry, account, chart=ChartSettings(**chart), contract_id=contract_id,
+                            entry2=_settings_entry2(data),
                             exit3_max_holding_days=_days(exit3.get("max_holding_days", 9), "exit3.max_holding_days"),
                             exit4_settings=_daily_stop_settings(data, "exit4"),
                             exit5_settings=_daily_stop_settings(data, "exit5"), **exits)
@@ -419,6 +447,8 @@ def _wire(settings):
         data[key] = str(data[key])
     for key in ("entry1_start_time", "entry1_end_time"):
         data["entry"][key] = data["entry"][key].isoformat(timespec="minutes")
+    for key in ("start_time", "end_time"):
+        data["entry2"][key] = data["entry2"][key].isoformat(timespec="minutes")
     data["entry"]["expiry_next_session_et"] = "09:35"
     return data
 
@@ -432,6 +462,7 @@ def _position_mark(position, session, close):
     pnl = (Decimal(str(close)) - position.entry_price) * position.shares - entry_fee
     return {
         "entry_time": position.entry_time, "entry_date": _ny_date(position.entry_time),
+        "entry_number": position.entry_number,
         "signal_time": position.signal_time, "bear_time": position.bear_time,
         "entry_price": float(position.entry_price), "initial_stop": position.initial_stop,
         "active_stop": position.active_stop, "active_stop_source": position.active_stop_source,
@@ -455,9 +486,11 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         raise ValueError("Enable at least one exit.")
     modes = list(labels)
     cases = [{"id": mode, "label": labels[mode], "trades": [], "events": [], "equity": [],
+              "entry_numbers": [1, 2] if mode == "trailing_stop" and settings.managed_entry2 else [1],
               "skips": Counter(), "open_position": None, "pending_entry": None}
              for mode in modes]
     pending_entries = dict.fromkeys(modes)
+    blocked_through = dict.fromkeys(modes)
     starting_cash = Decimal(str(settings.account.starting_balance))
     initial = float(starting_cash)
     balances = dict.fromkeys(modes, starting_cash)
@@ -586,6 +619,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                     if not case["equity"]:
                         _point(case["equity"], session.open_utc, equity)
                     trailing = mode == "trailing_stop"
+                    use_entry2 = trailing and settings.managed_entry2
                     upcoming = following or candidate
                     result = replay_day(
                         session, bars, atrs, chart_session["upper"], equity, settings.entry, settings.account, mode,
@@ -596,6 +630,9 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         holding_day=i - session_index[_ny_date(position.entry_time)] + 1 if trailing and position else None,
                         exit3_enabled=settings.trailing_stop, exit3_max_holding_days=settings.exit3_max_holding_days,
                         opening_stop_candidates=opening_stops.get(day, ()) if trailing else (),
+                        entry2=settings.entry2 if use_entry2 else None,
+                        volume_averages=volume_averages if use_entry2 else None,
+                        blocked_through=blocked_through[mode],
                     )
                     pending_entries[mode] = result.pending_entry
                     if trailing:
@@ -606,6 +643,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         if result.pending_entry is not None:
                             order = result.pending_entry
                             case["pending_entry"] = {"trigger": order.trigger, "expiry_time": order.expiry_time,
+                                                     "entry_number": order.entry_number,
                                                      "mark_time": max(bars[-1].time, order.bear_time + STEP)}
                     reason = result.skip_reason
                     if reason == "daily_upper_unavailable":
@@ -622,6 +660,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                     for trade in result.completed_trades:
                         if trade.exit_time > session.close_utc:
                             _point(case["equity"], session.close_utc, equity)
+                            blocked_through[mode] = trade.exit_time
                         equity += trade.pnl
                         entry_date = _ny_date(trade.entry_time)
                         exit_date = _ny_date(trade.exit_time)
@@ -670,7 +709,8 @@ def output_path(path: Path | None, settings: BacktestSettings, coverage: dict | 
     if use_default:
         if coverage is None:
             raise ValueError("Coverage is needed to name the default report.")
-        path = Path("output") / f"{_ticker(settings.ticker)}_5m_entry1_{coverage['start']}_{coverage['end']}.html"
+        entries = "entry1_entry2" if settings.managed_entry2 else "entry1"
+        path = Path("output") / f"{_ticker(settings.ticker)}_5m_{entries}_{coverage['start']}_{coverage['end']}.html"
     if os.name == "nt":
         _validate_windows_output_name(path)
     if use_default:

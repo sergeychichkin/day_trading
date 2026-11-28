@@ -117,6 +117,70 @@ def test_config_defaults_and_validation(runner, tmp_path):
     assert runner.load_settings(path).ticker == "BRK.B"
 
 
+@pytest.mark.parametrize(("table", "enabled", "start"), [
+    ("", False, "10:30"),
+    ("[entry2]\nenabled=true\n", True, "10:30"),
+    ('[entry2]\nenabled=true\nstart_time=11:00:00\nend_time="13:00"\n', True, "11:00"),
+])
+def test_entry2_config_and_default_output(runner, replay_files, table, enabled, start):
+    from dataclasses import replace
+
+    _, _, config = replay_files
+    config.write_text(config.read_text() + table, encoding="utf-8")
+    settings = runner.load_settings(config)
+    assert settings.entry2.enabled is enabled
+    assert settings.entry2.start_time.isoformat(timespec="minutes") == start
+    assert settings.entry2.min_volume_ratio == 5
+    assert settings.entry2.entry_atr_buffer == settings.entry2.stop_atr_buffer == 0.25
+    coverage = {"start": "2025-11-28", "end": "2025-12-01"}
+    assert runner.output_path(None, settings, coverage).name.startswith("SPY_5m_entry1_2025")
+    combined = runner.output_path(None, replace(settings, trailing_stop=True), coverage).name
+    assert combined.startswith("SPY_5m_entry1_entry2_" if enabled else "SPY_5m_entry1_2025")
+
+
+@pytest.mark.parametrize("value", [
+    'start_time="10:31"', 'start_time="15:00"', 'enabled=1', 'min_volume_ratio=-1',
+    'min_volume_ratio=inf', 'entry_atr_buffer=true', 'stop_atr_buffer=-0.25',
+])
+def test_entry2_rejects_invalid_settings(runner, replay_files, value):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + f"[entry2]\n{value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="entry2|Entry window|five-minute New York"):
+        runner.load_settings(config)
+
+
+def test_runner_entry2_uses_chart_sma_and_managed_exits(runner, replay_files):
+    from dataclasses import replace
+
+    store, daily, config = replay_files
+    friday = date(2025, 11, 28)
+    session, = sessions(friday, friday)
+    daily_data = json.loads(daily.read_bytes())
+    row = next(row for row in daily_data["bars"] if row["time"] == str(friday))
+    row.pop("upper")
+    row.pop("lower")
+    daily.write_text(json.dumps(daily_data), encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET open=100,high=104,low=98,close=103,volume=100 WHERE time=?", (session.open_utc,))
+        db.execute("UPDATE bars SET open=103,high=104,close=101 WHERE time=?", (session.open_utc + 300,))
+        db.execute("UPDATE bars SET high=104 WHERE time=?", (session.open_utc + 1200,))
+    config.write_text(config.read_text() + '[entry2]\nenabled=true\nstart_time="09:30"\n', encoding="utf-8")
+    settings = replace(runner.load_settings(config), trailing_stop=True)
+    pending = runner.run(settings, friday, friday)
+    assert pending["months"]["2025-11"][0]["bars"][0]["volume_sma_20"] == 14.5
+    managed = next(case for case in pending["scenarios"] if case["id"] == "trailing_stop")
+    assert managed["entry_numbers"] == [1, 2]
+    assert managed["pending_entry"]["entry_number"] == 2
+    assert all(case["entry_numbers"] == [1] for case in pending["scenarios"] if case is not managed)
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=110 WHERE time=?", (session.open_utc + 600,))
+        db.execute("UPDATE bars SET low=90 WHERE time=?", (session.open_utc + 900,))
+    filled = runner.run(settings, friday, friday)
+    managed = next(case for case in filled["scenarios"] if case["id"] == "trailing_stop")
+    trade, = managed["trades"]
+    assert (trade["entry_number"], trade["exit_reason"]) == (2, "protective_stop")
+
+
 def test_legacy_order_lifetime_loads_with_notice(runner, replay_files):
     _, _, config = replay_files
     with config.open("a", encoding="utf-8") as stream:
@@ -541,7 +605,7 @@ def test_exit3_entry_lower_prevents_first_following_raise_and_ignores_legacy_tai
     monday = date(2025, 12, 1)
     monday_session, monday_bars = tape({
         3: (100, 100.8, 99.8, 100.7), 4: (97, 105, 96, 104),
-        5: (104, 105, 99, 101), 6: (107, 108, 94, 106),
+        5: (101, 105, 99, 104), 6: (107, 108, 99, 106), 7: (109, 110, 94, 106),
     }, day=monday)
     with store._connection(write=True) as db:
         db.execute("UPDATE bars SET low=99 WHERE time=?", (monday_session.open_utc,))
@@ -553,7 +617,7 @@ def test_exit3_entry_lower_prevents_first_following_raise_and_ignores_legacy_tai
 
     with store._connection(write=True) as db:
         db.executemany("UPDATE bars SET open=?,high=?,low=?,close=? WHERE time=?", [
-            (bar.open, bar.high, bar.low, bar.close, bar.time) for bar in monday_bars[3:7]
+            (bar.open, bar.high, bar.low, bar.close, bar.time) for bar in monday_bars[3:8]
         ])
     settings = replace(settings, entry=replace(settings.entry, entry1_end_time=time(10, 0)))
     extended_data = runner.run(settings, wednesday, monday)
@@ -563,6 +627,7 @@ def test_exit3_entry_lower_prevents_first_following_raise_and_ignores_legacy_tai
     adjustment, = first["stop_adjustments"]
     assert adjustment["prior_session_count"] == 2 and adjustment["effective_time"] == first["exit_time"]
     assert second["date"] == monday.isoformat() and first["exit_time"] < second["entry_time"]
+    assert second["signal_time"] == first["exit_time"] + 300
     assert second["stop_adjustments"] == ()
     assert first["equity_after"] == pytest.approx(100000 + first["pnl"])
     assert second["equity_after"] == pytest.approx(first["equity_after"] + second["pnl"])

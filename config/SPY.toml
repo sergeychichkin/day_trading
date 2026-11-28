@@ -7,6 +7,14 @@ entry1_start_time = "09:30"
 entry1_end_time = "09:40"
 entry_atr_buffer = 0.3
 
+[entry2]
+enabled = true
+start_time = "10:30"
+end_time = "14:30"
+min_volume_ratio = 5.0
+entry_atr_buffer = 0.25
+stop_atr_buffer = 0.25
+
 [account]
 starting_balance = 100000
 risk_pct = 1
