@@ -349,7 +349,7 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
     store, daily, config = replay_files
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
     rows, _ = entry3_daily_rows(friday.date)
-    rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102}
+    rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102, "lower": 100}
     snapshot = json.loads(daily.read_bytes())
     daily.write_text(json.dumps({**snapshot, "bars": list(rows.values())}), encoding="utf-8")
     with store._connection(write=True) as db:
@@ -358,7 +358,7 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
                       "[entry3]\nenabled=true\nema_period=2\natr_sma_period=2\n", encoding="utf-8")
     data = run(replace(load_settings(config), exit4=True, exit5=True, trailing_stop=True), monday.date, monday.date)
     entry3 = next(case for case in data["scenarios"] if case["id"] == "entry3")
-    assert [trade["entry_number"] for trade in entry3["trades"]] == [3]
+    assert [(trade["entry_number"], trade["initial_stop"]) for trade in entry3["trades"]] == [(3, 100)]
     output = tmp_path / "entry3.html"
     write_report(output, data)
     page.context.set_offline(True)
@@ -373,11 +373,14 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
     expect(page.locator("#trades tbody td:first-child")).to_have_text("3")
     expect(page.locator("#ending-equity")).to_have_text(f"${entry3['stats']['ending_equity']:,.2f}")
     expect(page.locator("#execution")).to_contain_text("Exits 4 and 5")
+    expect(page.locator("#execution")).to_contain_text("lower of the order session's Daily Lower and the prior Daily Upper")
     expect(page.locator("#execution")).not_to_contain_text("Exit 3")
     expect(page.locator("#execution")).not_to_contain_text("opening candle must have a low")
     audit = page.locator("#orders tbody tr").filter(has_text="Prior daily close")
     expect(audit).to_contain_text("ATR/Close ÷ SMA 0.99×")
     expect(audit).to_contain_text("Prior Daily Upper 101")
+    submitted = page.locator("#orders tbody tr").filter(has_text="initial stop from Daily Lower")
+    expect(submitted).to_have_count(1)
 
 
 def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files, tmp_path):

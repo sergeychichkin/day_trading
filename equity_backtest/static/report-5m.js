@@ -497,7 +497,9 @@ function drawScenario() {
         ? `Entry 3 requires the prior daily EMA(${entry3.ema_period}) to turn red to green and daily ATR(20)/Close to be strictly below its SMA(${entry3.atr_sma_period}), including that session. `
             + "The first eligible bearish candle, including the opening candle, can submit once. "
             + `The buy stop uses the session high through that candle plus ${entry3.entry_atr_buffer} × its five-minute ATR(20), rounded up to the tick. `
-            + "The initial stop uses the prior Daily Upper. Enabled Exits 4 and 5 can raise it. " : "";
+            + "The initial stop uses the lower of the order session's Daily Lower and the prior Daily Upper, rounded down to the tick. "
+            + "Both levels must be available. The stop and share count are fixed at submission, including for an overnight fill. "
+            + "Enabled Exits 4 and 5 can raise the stop after entry. " : "";
     const tieRule = active.entry_numbers?.length > 1
         ? "If entries qualify on the same bear candle, the first valid submission in entry-number order wins. " : "";
     const exit3Scope = entry3Active && exit3Summary && (entry1Active || entry2Active)

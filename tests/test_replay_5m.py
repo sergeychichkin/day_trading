@@ -386,7 +386,7 @@ def test_entry2_overnight_fill_preserves_entry_identity_and_exit_source(replay):
 
 
 def entry3_day(replay, overrides, *, day=date(2025, 11, 26), prior_upper=100.009,
-               upper=None, lower=None, atr=2, **state):
+               upper=None, lower=101, atr=2, **state):
     session, bars = tape(overrides, day)
     prior = replay.Entry3Prior(session.open_utc - 63000, prior_upper, 0.8) if prior_upper is not None else None
     return replay.replay_day(
@@ -410,9 +410,31 @@ def test_entry3_opening_bear_below_prior_upper(replay):
 
 
 def test_entry3_invalid_stop_consumes_attempt(replay):
-    result = entry3_day(replay, {0: (103, 104, 99, 102), 1: (105, 108, 103, 104)}, prior_upper=104.50)
+    result = entry3_day(replay, {0: (104.50, 104.50, 99, 102), 1: (105, 108, 103, 104)},
+                        prior_upper=104.50, lower=104.50, atr=0)
     assert [event.action for event in result.events] == ["signal", "rejected"]
     assert result.skip_reasons == {3: "invalid_stop"}
+
+
+@pytest.mark.parametrize(("lower", "prior_upper", "stop", "source"), [
+    (99.009, 100.009, 99.00, "Daily Lower"),
+    (101, 100.009, 100.00, "Previous session Daily Upper"),
+    (100.009, 100.009, 100.00, "Daily Lower and previous session Daily Upper (equal)"),
+    (100.009, 100.008, 100.00, "Previous session Daily Upper"),
+])
+def test_entry3_selects_and_sizes_from_lower_stop_level(replay, lower, prior_upper, stop, source):
+    result = entry3_day(replay, {0: (103, 104, 99, 102)}, lower=lower, prior_upper=prior_upper)
+    submitted, = [event for event in result.events if event.action == "submitted"]
+    shares, _ = replay._size(104.50, stop, 100000, replay.AccountSettings())
+    assert (submitted.trigger, submitted.stop, submitted.shares) == (104.50, stop, shares)
+    assert submitted.detail.endswith(f"initial stop from {source}")
+
+
+def test_entry3_missing_daily_lower_consumes_attempt(replay):
+    result = entry3_day(replay, {0: (103, 104, 99, 102), 1: (105, 108, 103, 104)}, lower=None)
+    assert [(event.entry_number, event.action) for event in result.events] == [(3, "signal"), (3, "rejected")]
+    assert result.skip_reasons == {3: "daily_lower_unavailable"}
+    assert result.events[-1].detail == "Order session Daily Lower is unavailable"
 
 
 @pytest.mark.parametrize("earlier", [1, 2])
@@ -438,14 +460,16 @@ def test_entry3_overnight_lifecycle(replay, source):
     friday, monday = date(2025, 11, 28), date(2025, 12, 1)
     tape_values = dict.fromkeys(range(41), (103, 104, 101, 103))
     tape_values[41] = (104, 105, 101, 103)
-    order = entry3_day(replay, tape_values, day=friday).pending_entry
+    order = entry3_day(replay, tape_values, day=friday, lower=99.009).pending_entry
     monday_session, _ = tape(day=monday)
     assert (order.activation_time, order.expiry_time) == (monday_session.open_utc, monday_session.open_utc + 300)
+    assert order.stop == 99.00
     expired = entry3_day(replay, {1: (105, 108, 103, 106)}, day=monday, prior_upper=None, pending_entry=order)
     assert [event.time for event in expired.events if event.action == "expired"] == [order.expiry_time]
     held = entry3_day(replay, dict.fromkeys(range(78), (106, 107, 104, 106)),
-                      day=monday, prior_upper=None, pending_entry=order).position
+                      day=monday, prior_upper=None, lower=102, pending_entry=order).position
     assert (held.entry_time, held.entry_number) == (monday_session.open_utc, 3)
+    assert (held.initial_stop, held.shares) == (order.stop, order.shares)
     carried = entry3_day(replay, dict.fromkeys(range(78), (106, 107, 105, 107)),
                          day=date(2025, 12, 3), prior_upper=None, position=held, holding_day=3,
                          prior_lowers=(110, 111), opening_stop_candidates=(replay.StopCandidate(source, 1, 103),))

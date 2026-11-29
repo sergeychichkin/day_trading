@@ -227,7 +227,8 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     store, daily, config = replay_files
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
     rows, _ = entry3_daily_rows(friday.date)
-    rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102}
+    today = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102, "lower": 101.50}
+    rows[str(monday.date)] = today
 
     def write_daily():
         daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
@@ -245,6 +246,15 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     trade, = entry3_case(complete)["trades"]
     assert (trade["entry_number"], trade["initial_stop"], trade["prior_daily"]["date"]) == (3, 101, str(friday.date))
     assert entry3_case(complete)["events"][0]["time"] == monday.open_utc + 300
+
+    today.update(open=112, high=115)
+    write_daily()
+    mismatch_today = entry3_case(runner.run(settings, monday.date, monday.date))
+    assert mismatch_today["skips"] == {"daily_lower_unavailable": 1}
+    assert [event["action"] for event in mismatch_today["events"]] == ["signal", "rejected"]
+    today.update(open=104, high=110)
+    write_daily()
+
     with store._connection(write=True) as db:
         db.execute("UPDATE metadata SET value=? WHERE key='verified_contiguous_start'", (str(monday.date),))
     boundary = runner.run(settings, monday.date, monday.date)
