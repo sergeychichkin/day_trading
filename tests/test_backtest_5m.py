@@ -281,6 +281,16 @@ def test_entry4_daily_qualification(runner, condition, qualifies):
     assert changed[str(today)] == facts
 
 
+def test_entry4_treats_equal_emas_with_different_periods_as_equal(runner):
+    today = date(2025, 12, 1)
+    history = sessions(date(2025, 11, 17), date(2025, 11, 28))[-4:]
+    rows = {str(session.date): {"open": 10, "high": 11, "low": 9, "close": close}
+            for session, close in zip(history, (9.95, 10.03, 9.96, 10.00), strict=True)}
+    settings = runner.Entry4Settings(enabled=True, fast_ema_period=2, slow_ema_period=3)
+    stats, _ = runner._daily_context(rows, today, (), 0.01, entry4=settings)
+    assert "entry4_signal_time" not in stats[str(today)]  # Both EMAs equal 9.99 after the fast EMA turns up.
+
+
 @pytest.mark.parametrize("bad", ["enabled=0", "fast_ema_period=0", "slow_ema_period=true", "slow_ema_period=1.5"])
 def test_entry4_invalid_settings(runner, replay_files, bad):
     _, _, config = replay_files

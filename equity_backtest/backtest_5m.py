@@ -294,8 +294,9 @@ def _daily_snapshot(path, ticker):
 
 
 class _DailyEMA:
-    def __init__(self, period):
+    def __init__(self, period, *, exact=False):
         self.period = period
+        self.alpha = Fraction(2, period + 1) if exact else 2 / (period + 1)
         self.reset()
 
     def reset(self):
@@ -308,7 +309,7 @@ class _DailyEMA:
             if len(self.seed) == self.period:
                 self.value = sum(self.seed) / self.period
             return False
-        updated = self.value + (close - self.value) * (2 / (self.period + 1))
+        updated = self.value + (close - self.value) * self.alpha
         turned_green = self.direction == "down" and updated > self.value
         if updated > self.value:
             self.direction = "up"
@@ -330,10 +331,12 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
     entry3 = entry3 if entry3 and entry3.enabled else None
     entry4 = entry4 if entry4 and entry4.enabled else None
     atr_percentages = deque(maxlen=min(entry3.atr_sma_period, len(calendar)) if entry3 else 0)
-    ema_periods = {entry3.ema_period} if entry3 else set()
+    ema3 = _DailyEMA(entry3.ema_period) if entry3 else None
+    entry4_emas = {}
     if entry4:
-        ema_periods.update((entry4.fast_ema_period, entry4.slow_ema_period))
-    emas = {period: _DailyEMA(period) for period in ema_periods}
+        # Distinct periods can converge to exactly the same value despite rounding differently as floats.
+        entry4_emas = {period: _DailyEMA(period, exact=True)
+                       for period in (entry4.fast_ema_period, entry4.slow_ema_period)}
     streak = 0
     bear_streak = 0
     lows = deque(maxlen=min(len(calendar), max((rule.lookback for _, rule in rules), default=0)))
@@ -351,7 +354,9 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
             atr = WilderATR(20)
             volumes.clear()
             atr_percentages.clear()
-            for ema in emas.values():
+            if ema3:
+                ema3.reset()
+            for ema in entry4_emas.values():
                 ema.reset()
             streak = 0
             bear_streak = 0
@@ -404,21 +409,25 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
             "body_atr20_ratio": abs(close - opening) / atr_value if atr_value else None,
             "atr20_close_pct": atr_close_pct,
         }
-        upturns = {period for period, ema in emas.items() if ema.update(close)}
+        ema3_upturn = ema3.update(close) if ema3 else False
         if entry3 and atr_close_pct is not None:
             percent = Fraction(str(atr_close_pct))
             atr_percentages.append(percent)
-            if entry3.ema_period in upturns and len(atr_percentages) == entry3.atr_sma_period:
+            if ema3_upturn and len(atr_percentages) == entry3.atr_sma_period:
                 total = sum(atr_percentages)
                 scaled = percent * entry3.atr_sma_period
                 if scaled < total:
                     previous["entry3_atr_close_ratio"] = float(scaled / total)
                     previous["entry3_signal_time"] = session.close_utc
-        if entry4 and entry4.fast_ema_period in upturns:
-            fast = emas[entry4.fast_ema_period].value
-            slow = emas[entry4.slow_ema_period].value
-            if slow is not None and fast > slow:
-                previous.update(entry4_signal_time=session.close_utc, entry4_fast_ema=fast, entry4_slow_ema=slow)
+        if entry4:
+            exact_close = Fraction(str(close))
+            upturns = {period for period, ema in entry4_emas.items() if ema.update(exact_close)}
+            if entry4.fast_ema_period in upturns:
+                fast = entry4_emas[entry4.fast_ema_period].value
+                slow = entry4_emas[entry4.slow_ema_period].value
+                if slow is not None and fast > slow:
+                    previous.update(entry4_signal_time=session.close_utc,
+                                    entry4_fast_ema=float(fast), entry4_slow_ema=float(slow))
     return stats, opening_stops
 
 
