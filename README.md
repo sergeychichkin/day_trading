@@ -1,6 +1,6 @@
 # Five-minute equity backtester
 
-Run Entries 1 and 2 with a shared protective stop against verified local five-minute and daily data for a US-listed stock or ETF. Open the standalone HTML for the chart, Executed Trades Log and order audit. The first trade-log column, **Entry**, shows the entry number.
+Run Entries 1, 2, and 3 against verified local five-minute and daily data for a US-listed stock or ETF. Open the standalone HTML for the chart, Executed Trades Log and order audit. The first trade-log column, **Entry**, shows the entry number.
 
 ## Setup on Windows
 
@@ -13,11 +13,11 @@ python -m venv .venv
 
 ## Run the replay
 
-The included [SPY config](config/SPY.toml) enables Entry 1 and uses the installed SPY caches. To include Entry 2, set `enabled = true` under `[entry2]`. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default `output/<TICKER>_5m_entry1_entry2_<start>_<end>.html` for a combined run or `output/<TICKER>_5m_entry1_<start>_<end>.html` for an Entry 1-only run.
+The included SPY config enables Entries 1 and 2 and uses the installed SPY caches. Entry 3 can be enabled in the symbol config using the example below. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default report for the selected dates and enabled entries, for example `output/SPY_5m_entry1_entry2_entry3_2020-01-02_2020-12-31.html`. [SPY config](config/SPY.toml)
 
-The combined report opens on **Combined**. Use the **Entry** dropdown to switch between **Entry 1**, **Entry 2**, and **Combined**. Each choice starts with its own copy of the configured balance and uses the same managed exits. The combined replay shares one account between the two entries.
+When a managed replay includes multiple entries, the report opens on **Combined**. Use the **Entry** dropdown to switch between the enabled entries and **Combined**. Each view starts with the configured balance. Combined shares one account across its entries.
 
-In **Combined**, the report counts and displays skip reasons separately for each entry, including when both skip in the same session.
+In **Combined**, the report counts and displays skip reasons for each entry, including when multiple entries skip in the same session.
 
 ```powershell
 .\.venv\Scripts\python.exe -m equity_backtest.backtest_5m --config config/SPY.toml
@@ -52,15 +52,32 @@ Set `entry1_start_time`, `entry1_end_time` and `entry_atr_buffer` under `[entry1
 1. In the immediately preceding regular NYSE session, require **both** volume checks. Daily volume must be strictly above its 20-session SMA, including that session; a missing or zero SMA cannot qualify. Also require a bullish five-minute candle starting within the configured window (default 10:30 a.m.–2:30 p.m. ET, inclusive) with a Volume Ratio strictly above the configured threshold (default 5). Use verified five-minute bars and the chart's 20-bar volume SMA, including the bull candle. That session's final regular five-minute close must still be strictly above its plotted Daily Upper.
 2. Today's first regular five-minute candle must have a low strictly above that same Daily Upper. If it passes, wait for the first eligible bear candle, including the opening candle if it is bearish and the account is free. An opening candle can pass the low check while the account is occupied. After that, wait until a bear candle is eligible to submit. Allow one Entry 2 order attempt per session.
 3. At the bear close, set the buy stop to the higher of today's regular-session high through that candle plus the ATR buffer (default 0.25 × the bear candle's five-minute ATR(20)) or the previous session's final regular five-minute close. Round up to the tick. Set the initial stop at the previous session's plotted Daily Upper, rounded down to the tick. The order audit identifies the prior bull candle and Upper.
-4. Use Entry 1's position sizing, next-bar activation and 9:35 a.m. ET expiry the next NYSE session. Manage the position with the shared Exits 3–5. Set `enabled`, `start_time`, `end_time`, `min_volume_ratio`, and `entry_atr_buffer` under `[entry2]`. An older config can include `stop_atr_buffer`, which emits a deprecation warning. A config without `[entry2]` uses Entry 1 only, as do the optional same-day-close and next-session-open comparisons.
+4. Use Entry 1's position sizing, next-bar activation and 9:35 a.m. ET expiry the next NYSE session. Manage the position with the shared Exits 3–5. Set `enabled`, `start_time`, `end_time`, `min_volume_ratio`, and `entry_atr_buffer` under `[entry2]`. An older config can include `stop_atr_buffer`, which emits a deprecation warning.
 
-Both entries require a flat account with no working entry order to submit. The first valid submission gets the order. Entry 1 wins if both qualify on the same bear candle. Entry 2 can still wait for a later eligible bear after an Entry 1 order resolves. The candle that closes a position or rejects a working order is ineligible.
+### Entry 3
+
+Add this section to the symbol config. In its existing `[exits]` section, set `exit4 = true` and `exit5 = true` to enable both daily stop reviews. Entry 3 is disabled by default.
+
+```toml
+[entry3]
+enabled = true
+ema_period = 20
+atr_sma_period = 60
+entry_atr_buffer = 0.25
+```
+
+1. Use the immediately preceding NYSE session. Its daily `100 × Wilder ATR(20) ÷ close` must be strictly below its SMA, which includes that session. The configurable close EMA must turn from red to green on that same session. Red is falling and green is rising. A flat EMA keeps its last color. Missing daily data resets indicator warmup, and the SMA must be positive.
+2. Wait for the first eligible regular five-minute candle with `close < open`. The opening candle can qualify at any opening price or low. At that candle's close, set a fixed buy stop at today's regular-session high so far plus `entry_atr_buffer ×` the candle's five-minute Wilder ATR(20), rounded up to the tick. Allow one attempt per session.
+3. Use the prior session's plotted Daily Upper, rounded down to the tick, as the initial protective stop. It must be positive and strictly below the entry trigger. When verified prior five-minute data is available, its opening price must agree with the prior daily open within the existing 5% consistency check. The audit shows the qualifying daily close, volatility ratio and Daily Upper.
+4. Use Entry 1's position sizing. The order activates on the next regular-session bar and expires at 9:35 a.m. ET the next NYSE session. After a fill, the initial stop and enabled Exits 4 and 5 protect the position.
+
+All entries require a flat account with no working entry order to submit. When multiple entries qualify on the same bear candle, the first valid submission in entry-number order wins. A waiting entry can use a later eligible bear after an earlier order or position resolves. The candle that closes a position or rejects a working order is ineligible. The optional same-day-close and next-session-open comparisons use Entry 1 only.
 
 ### Shared stop for Exits 3–5
 
 The default replay carries one position and one protective stop. The highest eligible raise takes effect. Ties go to the lowest exit number, and an equal price keeps the active stop's source. **Exit Reason**, after **Net P&L**, gives `Initial SL` or the rule that set the stop at the fill. The report shows any position still open at cutoff.
 
-- **Exit 3.** From the 9:45 a.m. ET candle on holding days 3–9, use the first bull candle whose high is strictly below either of the prior two valid Daily Lowers and whose low minus half its five-minute ATR(20) raises the stop. Apply the raise on the next regular-session bar, with at most one effective Exit 3 raise per session. Set the last eligible holding day with `[exit3].max_holding_days`. A raise must take effect by that day's close. The active stop protects the position after that.
+- **Exit 3.** Applies to Entries 1 and 2. From the 9:45 a.m. ET candle on holding days 3–9, use the first bull candle whose high is strictly below either of the prior two valid Daily Lowers and whose low minus half its five-minute ATR(20) raises the stop. Apply the raise on the next regular-session bar, with at most one effective Exit 3 raise per session. Set the last eligible holding day with `[exit3].max_holding_days`. A raise must take effect by that day's close. The active stop protects the position after that.
 - **Exit 4.** The third consecutive daily bear candle triggers a stop review at the next NYSE open for a carried position.
 - **Exit 5.** A daily EMA20 change from green to red triggers the same review at the next NYSE open for a carried position.
 

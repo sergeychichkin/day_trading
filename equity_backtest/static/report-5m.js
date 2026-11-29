@@ -98,7 +98,7 @@ const tradeMarkers = new Map();
 const tradeChartSessions = [...Object.values(data.months).flat(), ...(data.chart_context ?? [])]
     .sort((a, b) => a.date.localeCompare(b.date));
 const tradeSessionsAfter = data.trade_chart_sessions_after ?? 20;
-const compareEntries = data.scenarios.some(item => item.id === "entry2");
+const compareEntries = data.scenarios.some(item => item.id === "entry2" || item.id === "entry3");
 const reportCases = compareEntries ? data.scenarios.filter(item => item.exit_mode === "trailing_stop") : data.scenarios;
 let active = compareEntries ? reportCases.find(item => item.id === "trailing_stop") : reportCases[0];
 
@@ -166,12 +166,16 @@ function drawEvents(month, lastMonth) {
             const adjustment = event.adjustment;
             const intradayAdjustment = adjustment && (adjustment.source ?? 3) === 3;
             const trigger = adjustment && scopedBars.get(adjustment.candle_time);
-            const openingCheck = event.prior_signal_time != null;
-            const chartTime = openingCheck ? event.time - STEP
+            const hasPriorSignal = event.prior_signal_time != null;
+            const chartTime = hasPriorSignal ? event.time - STEP
                 : intradayAdjustment && trigger ? adjustment.candle_time : event.time;
             let detail = `${entryLabel(event)} · ${event.detail}`;
-            if (openingCheck) {
-                detail += ` · Prior high-volume bull ${timestamp(event.prior_signal_time)} ET · Prior Daily Upper ${referencePrice.format(event.prior_upper)}`;
+            if (hasPriorSignal) {
+                const priorLabel = entryNumber(event) === 3 ? "Prior daily close" : "Prior high-volume bull";
+                detail += ` · ${priorLabel} ${timestamp(event.prior_signal_time)} ET · Prior Daily Upper ${referencePrice.format(event.prior_upper)}`;
+                if (event.prior_atr_close_ratio != null) {
+                    detail += ` · ATR/Close ÷ SMA ${event.prior_atr_close_ratio.toFixed(2)}×`;
+                }
             }
             if (adjustment) {
                 const triggerLabel = intradayAdjustment ? "Triggering candle" : "Triggering daily close";
@@ -323,7 +327,7 @@ function drawMonth(month, focusDay, focusTime, tradeWindow) {
     }
     const markers = active.events.filter(event => event.action === "signal" && scopedBars.has(event.time - STEP))
         .map(event => ({time: event.time - STEP, position: "aboveBar", shape: "circle", color: colors.upper,
-            text: entryNumber(event) === 2 ? "Entry 2 signal" : "Signal"}));
+            text: entryNumber(event) === 1 ? "Signal" : `${entryLabel(event)} signal`}));
     const position = active.open_position;
     const charts = position ? [...active.trades, {...position, date: position.entry_date}] : active.trades;
     for (const trade of charts) {
@@ -483,11 +487,23 @@ function drawScenario() {
     active = reportCases.find(item => item.id === get("scenario").value) ?? reportCases[0];
     const entry1Active = active.entry_numbers?.includes(1) ?? true;
     const entry2Active = active.entry_numbers?.includes(2);
+    const entry3Active = active.entry_numbers?.includes(3);
+    const managed = compareEntries || active.id === "trailing_stop";
     const firstWindow = entry1Active ? ` · Entry 1 bull window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
     const secondWindow = entry2Active ? ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
         + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×` : "";
+    const entry3Parameters = entry3Active ? ` · Entry 3 daily EMA(${entry3.ema_period}) · ATR/Close ÷ SMA(${entry3.atr_sma_period}) < 1×` : "";
+    const entry3Execution = entry3Active
+        ? `Entry 3 requires the prior daily EMA(${entry3.ema_period}) to turn red to green and daily ATR(20)/Close to be strictly below its SMA(${entry3.atr_sma_period}), including that session. `
+            + "The first eligible bearish candle, including the opening candle, can submit once. "
+            + `The buy stop uses the session high through that candle plus ${entry3.entry_atr_buffer} × its five-minute ATR(20), rounded up to the tick. `
+            + "The initial stop uses the prior Daily Upper. Enabled Exits 4 and 5 can raise it. " : "";
+    const tieRule = active.entry_numbers?.length > 1
+        ? "If entries qualify on the same bear candle, the first valid submission in entry-number order wins. " : "";
+    const exit3Scope = entry3Active && exit3Summary && (entry1Active || entry2Active)
+        ? ` Exit 3 applies to ${entry2Active ? "Entries 1 and 2" : "Entry 1"}.` : "";
     get("parameters").textContent = `${c.start} through ${c.end}` + firstWindow
-        + secondWindow + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
+        + secondWindow + entry3Parameters + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
     get("execution").textContent = (entry1Active ? entry1Execution : "") + (entry2Active
         ? "Entry 2 requires prior-session daily volume strictly above its 20-session SMA, including that session. "
             + `It also requires a bullish five-minute candle in the prior-session window with volume above ${entry2.min_volume_ratio} × its 20-bar SMA, including that candle. `
@@ -496,8 +512,8 @@ function drawScenario() {
             + `The buy stop is the higher of today's regular-session high through that bear plus ${entry2.entry_atr_buffer} × its five-minute ATR(20) `
             + "and the previous regular session's close, rounded up to the tick. "
             + "The initial stop uses the previous session's Daily Upper. " : "")
-        + (entry1Active && entry2Active ? "Entry 1 wins if both entries qualify on the same bear candle. " : "")
-        + orderExecution + (compareEntries || active.id === "trailing_stop" ? exit3Summary + dailyExitSummary : "");
+        + entry3Execution + tieRule + orderExecution
+        + (managed ? exit3Scope + (entry1Active || entry2Active ? exit3Summary : "") + dailyExitSummary : "");
     const stats = active.stats;
     get("ending-equity").textContent = money(stats.ending_equity);
     get("net-pnl").textContent = money(stats.net_pnl);
@@ -551,7 +567,7 @@ for (const item of reportCases) {
 }
 get("scenario").value = active.id;
 get("ticker").textContent = data.ticker;
-const {entry, entry2, account} = data.settings;
+const {entry, entry2, entry3, account} = data.settings;
 const c = data.coverage;
 get("coverage").textContent = `${count.format(c.signal_sessions)} signal sessions · ${count.format(c.signal_bars)} signal bars`
     + ` · ${count.format(c.warmup_bars)} ATR warmup bars · Published cache ${c.cache_start} through ${c.cache_end}`
