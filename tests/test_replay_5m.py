@@ -385,6 +385,75 @@ def test_entry2_overnight_fill_preserves_entry_identity_and_exit_source(replay):
     assert trade.signal_time == tape(day=friday)[0].open_utc
 
 
+def entry3_day(replay, overrides, *, day=date(2025, 11, 26), prior_upper=100.009,
+               upper=None, lower=None, atr=2, **state):
+    session, bars = tape(overrides, day)
+    prior = replay.Entry3Prior(session.open_utc - 63000, prior_upper, 0.8) if prior_upper is not None else None
+    return replay.replay_day(
+        session, bars, [atr] * len(bars), upper, 100000,
+        replay.EntrySettings(), replay.AccountSettings(), "trailing_stop", session_lower=lower,
+        entry3=replay.Entry3Settings(enabled=True), entry3_prior=prior,
+        entry1_enabled=upper is not None, **state,
+    )
+
+
+def test_entry3_opening_bear_below_prior_upper(replay):
+    session, _ = tape()
+    result = entry3_day(replay, {0: (103, 104, 99, 102), 1: (104, 105, 103, 104)})
+    order, = [event for event in result.events if event.action == "submitted"]
+    fill, = [event for event in result.events if event.action == "filled"]
+    size, _ = replay._size(104.50, 100.00, 100000, replay.AccountSettings())
+    assert (order.entry_number, order.trigger, order.stop, order.shares) == (3, 104.50, 100.00, size)
+    assert fill.time == session.open_utc + 300
+    signal, = [event for event in result.events if event.action == "signal"]
+    assert (signal.prior_upper, signal.prior_atr_close_ratio) == (100.009, 0.8)
+
+
+def test_entry3_invalid_stop_consumes_attempt(replay):
+    result = entry3_day(replay, {0: (103, 104, 99, 102), 1: (105, 108, 103, 104)}, prior_upper=104.50)
+    assert [event.action for event in result.events] == ["signal", "rejected"]
+    assert result.skip_reasons == {3: "invalid_stop"}
+
+
+@pytest.mark.parametrize("earlier", [1, 2])
+@pytest.mark.parametrize("valid_stop", [False, True])
+def test_entry3_waits_for_shared_account(replay, earlier, valid_stop):
+    state = ({"upper": 101, "lower": 98 if valid_stop else 108} if earlier == 1 else {
+        "entry2": replay.Entry2Settings(enabled=True),
+        "entry2_prior": replay.Entry2Prior(100 if valid_stop else 101.01, 1, 103),
+    })
+    result = entry3_day(replay, {
+        0: (103, 104, 101, 104), 1: (104, 105, 102, 103),
+        2: (105, 106, 97, 103), 3: (104, 110, 102, 103),
+    }, **state)
+    submitted = [event.entry_number for event in result.events if event.action == "submitted"]
+    assert submitted == ([earlier, 3] if valid_stop else [3])
+    if valid_stop:
+        assert result.completed_trades[0].entry_number == earlier
+        assert result.pending_entry.bear_time == tape()[0].open_utc + 900
+
+
+@pytest.mark.parametrize("source", [4, 5])
+def test_entry3_overnight_lifecycle(replay, source):
+    friday, monday = date(2025, 11, 28), date(2025, 12, 1)
+    tape_values = dict.fromkeys(range(41), (103, 104, 101, 103))
+    tape_values[41] = (104, 105, 101, 103)
+    order = entry3_day(replay, tape_values, day=friday).pending_entry
+    monday_session, _ = tape(day=monday)
+    assert (order.activation_time, order.expiry_time) == (monday_session.open_utc, monday_session.open_utc + 300)
+    expired = entry3_day(replay, {1: (105, 108, 103, 106)}, day=monday, prior_upper=None, pending_entry=order)
+    assert [event.time for event in expired.events if event.action == "expired"] == [order.expiry_time]
+    held = entry3_day(replay, dict.fromkeys(range(78), (106, 107, 104, 106)),
+                      day=monday, prior_upper=None, pending_entry=order).position
+    assert (held.entry_time, held.entry_number) == (monday_session.open_utc, 3)
+    carried = entry3_day(replay, dict.fromkeys(range(78), (106, 107, 105, 107)),
+                         day=date(2025, 12, 3), prior_upper=None, position=held, holding_day=3,
+                         prior_lowers=(110, 111), opening_stop_candidates=(replay.StopCandidate(source, 1, 103),))
+    assert carried.position.active_stop == 103
+    assert [event.adjustment.source for event in carried.events if event.adjustment] == [source]
+    assert carried.position.pending_stop is None
+
+
 def test_exit3_ignores_first_three_bars_and_raises_once(replay):
     monday = date(2025, 12, 1)
     session, _ = tape(day=monday)
