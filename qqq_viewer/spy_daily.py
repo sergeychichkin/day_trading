@@ -145,6 +145,11 @@ def _publish(path: Path, candidate: dict, *, validate_identity: Callable | None 
         _write_snapshot(path, candidate)
 
 
+def _validate_spy_ticker(snapshot: dict) -> None:
+    if "ticker" in snapshot and snapshot["ticker"] != "SPY":
+        raise ValueError("Daily cache ticker does not match SPY.")
+
+
 def refresh(path: Path, now: datetime, *, download: Callable | None = None) -> dict:
     dates = _completed_dates(now)
     if not dates:
@@ -158,7 +163,7 @@ def refresh(path: Path, now: datetime, *, download: Callable | None = None) -> d
         interval="1d", auto_adjust=False, actions=False, prepost=False, progress=False, threads=False,
     )
     snapshot = _snapshot(dates, _normalize(frame, set(dates)))
-    _publish(path, snapshot)
+    _publish(path, snapshot, validate_identity=_validate_spy_ticker)
     return snapshot
 
 

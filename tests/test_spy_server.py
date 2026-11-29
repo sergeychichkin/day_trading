@@ -63,3 +63,13 @@ def test_spy_api_reports_empty_cache(tmp_path):
     with running_spy_server(tmp_path / "absent.json") as url:
         with urlopen(f"{url}/api/spy/daily") as response:
             assert json.load(response) == {"bars": [], "missing_sessions": [], "through": None}
+
+
+def test_spy_api_rejects_cache_for_a_different_ticker(snapshot):
+    path, data = snapshot
+    path.write_text(json.dumps({**data, "ticker": "AAPL"}), encoding="utf-8")
+    with running_spy_server(path) as url:
+        with pytest.raises(HTTPError) as error:
+            urlopen(f"{url}/api/spy/daily")
+        assert error.value.code == 400
+        assert "ticker" in json.load(error.value)["error"]

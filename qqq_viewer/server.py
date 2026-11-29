@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 from equity_backtest.report_5m import CHART_LIBRARY
 
-from .spy_daily import DEFAULT_CACHE as SPY_CACHE
+from .spy_daily import DEFAULT_CACHE as SPY_CACHE, _validate_spy_ticker
 
 STATIC = Path(__file__).with_name("static")
 ASSETS = {
@@ -50,11 +50,15 @@ def make_server(port: int, *, spy_cache: Path = SPY_CACHE) -> ThreadingHTTPServe
                     self.respond(200, content_type, asset.read_bytes())
                 elif path == "/api/spy/daily":
                     try:
-                        snapshot = spy_cache.read_bytes()
+                        raw_snapshot = spy_cache.read_bytes()
                     except FileNotFoundError:
                         self.json(200, {"bars": [], "missing_sessions": [], "through": None})
                     else:
-                        self.respond(200, "application/json; charset=utf-8", snapshot)
+                        snapshot = json.loads(raw_snapshot)
+                        if not isinstance(snapshot, dict):
+                            raise ValueError("Malformed SPY daily snapshot.")
+                        _validate_spy_ticker(snapshot)
+                        self.respond(200, "application/json; charset=utf-8", raw_snapshot)
                 else:
                     self.json(404, {"error": "Page not found."})
             except ValueError as exc:

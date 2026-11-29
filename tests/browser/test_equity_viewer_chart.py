@@ -1,7 +1,7 @@
 import json
 from datetime import date
 
-from playwright.sync_api import expect
+from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from equity_backtest.history_5m import sessions
 from tests.test_equity_viewer_server import running_daily_server, series
@@ -119,3 +119,59 @@ def test_empty_viewer_names_selected_ticker_and_cache(page, tmp_path):
         expect(page.locator("#month")).to_be_disabled()
         expect(page.locator("#empty")).to_contain_text("equity_viewer.daily --ticker AAPL")
         expect(page.locator("#empty")).to_contain_text(f'--cache "{path}"')
+
+
+def test_ema_period_one_keeps_line_break_at_missing_session(page, tmp_path):
+    path = tmp_path / "aapl.json"
+    path.write_text(json.dumps(series(count=36, missing=["2025-09-05"])), encoding="utf-8")
+    capture_charts(page)
+    with running_daily_server(cache=path, ticker="AAPL", ema_period=1) as url:
+        page.goto(f"{url}/daily")
+        expect(page.get_by_text("EMA 1", exact=True)).to_be_visible()
+        segments = page.evaluate("""[...dailyChartsUnderTest[0].series]
+            .filter(s => s.seriesType() === "Line" && s.options().priceScaleId !== "volume")
+            .map(s => s.data().map(point => point.time))""")
+        assert len(segments) == 2
+        assert ["2025-08-29", "2025-09-02"] == [day for day in segments[0] if day in ("2025-08-29", "2025-09-02")]
+        assert segments[0][-1] == "2025-09-04" and segments[1][0] == "2025-09-08"
+
+
+def test_acquisition_cache_coverage_ignores_prelisting_dates(page, tmp_path):
+    snapshot = series(count=10)
+    snapshot["missing_sessions"] = [bar["time"] for bar in snapshot["bars"][:2]]
+    snapshot["bars"] = snapshot["bars"][2:]
+    path = tmp_path / "aapl.json"
+    original = json.dumps(snapshot)
+    path.write_text(original, encoding="utf-8")
+    with running_daily_server(cache=path, ticker="AAPL") as url:
+        page.goto(f"{url}/daily")
+        expect(page.locator("#coverage")).to_contain_text("2025-08: 8 / 8 sessions")
+        assert path.read_text(encoding="utf-8") == original
+
+
+def test_daily_panes_align_dates_with_wide_price_labels(page, tmp_path):
+    snapshot = series()
+    for bar in snapshot["bars"]:
+        for field in ("open", "high", "low", "close"):
+            bar[field] *= 100_000_000
+    path = tmp_path / "aapl.json"
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    capture_charts(page)
+    with running_daily_server(cache=path, ticker="AAPL") as url:
+        page.goto(f"{url}/daily")
+        expect(page.get_by_role("heading", name="AAPL")).to_be_visible()
+        day = snapshot["bars"][-2]["time"]
+        try:
+            page.wait_for_function("""day => {
+                const [price, atr] = dailyChartsUnderTest.map(({chart}) => chart);
+                const x = chart => chart.timeScale().timeToCoordinate(day);
+                return x(price) > 0 && x(atr) > 0 && Math.abs(x(price) - x(atr)) < 1
+                    && price.priceScale('right').width() === atr.priceScale('right').width();
+            }""", arg=day, timeout=3000)
+        except PlaywrightTimeout:
+            pytest_state = page.evaluate("""day => dailyChartsUnderTest.map(({chart}) => ({
+                x: chart.timeScale().timeToCoordinate(day), range: chart.timeScale().getVisibleLogicalRange(),
+                width: chart.timeScale().width(), axis: chart.priceScale('right').width(),
+                minimum: chart.priceScale('right').options().minimumWidth,
+            }))""", day)
+            raise AssertionError(f"Unaligned chart state: {pytest_state}") from None

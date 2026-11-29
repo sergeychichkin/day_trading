@@ -5,7 +5,7 @@ import json
 import math
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -95,7 +95,7 @@ def refresh(path: Path, now: datetime, *, ticker: str, download: Callable | None
     if not dates:
         raise ValueError("No completed U.S. sessions in the requested range.")
     frame, metadata = (download or _download)(ticker, START, dates[-1])
-    if (not isinstance(metadata, dict) or metadata.get("exchangeTimezoneName") not in US_TIMEZONES
+    if (not isinstance(metadata, Mapping) or metadata.get("exchangeTimezoneName") not in US_TIMEZONES
             or metadata.get("exchangeName") not in US_EXCHANGES
             or metadata.get("instrumentType") not in ("EQUITY", "ETF")
             or metadata.get("symbol", ticker) != ticker):

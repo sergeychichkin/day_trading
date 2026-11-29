@@ -1,6 +1,7 @@
 import json
 from datetime import date, datetime, timezone
 from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -95,3 +96,46 @@ def test_load_snapshot_identity(tmp_path):
     for invalid in ("VOD.L", "../SPY", "^GSPC"):
         with pytest.raises(ValueError, match="ticker"):
             normalize_ticker(invalid)
+
+
+def test_yahoo_adapter_accepts_lazy_history_metadata(tmp_path, monkeypatch):
+    import yfinance
+    from yfinance.scrapers import history
+
+    from equity_viewer.daily import refresh
+
+    def unexpected_request():
+        pytest.fail("The daily adapter must not load lazy intraday metadata.")
+
+    lazy_type = getattr(history, "HistoryMetadata", None)
+    metadata = (lazy_type(SimpleNamespace(_history_metadata=US_METADATA,
+                                         _load_history_metadata_trading_periods=unexpected_request))
+                if lazy_type else MappingProxyType(US_METADATA))
+
+    def ticker(symbol):
+        assert symbol == "AAPL"
+
+        def daily_history(**options):
+            assert options["interval"] == "1d" and options["end"] == "2025-11-29"
+            assert not options["auto_adjust"] and not options["prepost"]
+            return provider(["2025-11-26"])("AAPL", date(2000, 1, 1), date(2025, 11, 28))[0]
+
+        return SimpleNamespace(history=daily_history, history_metadata=metadata)
+
+    monkeypatch.setattr(yfinance, "Ticker", ticker)
+    path = tmp_path / "aapl.json"
+    assert refresh(path, NOW, ticker="AAPL")["ticker"] == "AAPL"
+    assert path.exists()
+
+
+def test_legacy_spy_downloader_preserves_generic_cache(tmp_path):
+    from equity_viewer.daily import refresh
+    from qqq_viewer.spy_daily import refresh as refresh_spy
+
+    path = tmp_path / "shared.json"
+    source = provider(["2025-11-26"])
+    refresh(path, NOW, ticker="AAPL", download=source)
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match="ticker"):
+        refresh_spy(path, NOW, download=lambda ticker, **_: source(ticker, date(2000, 1, 1), date(2025, 11, 28))[0])
+    assert path.read_bytes() == original

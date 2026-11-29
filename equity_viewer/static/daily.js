@@ -23,6 +23,7 @@ const volatilityOptions = {
 const barByDate = new Map();
 const monthRanges = new Map();
 const missingByMonth = new Map();
+const gapStarts = new Set();
 const createdLines = [];
 let history, plottedBars, through, lastDate;
 let trailingMissing = 0;
@@ -35,12 +36,14 @@ function dateKey(time) {
     ].join("-");
 }
 
+let scaleWidth = 92;
 function makeChart(id, bottomMargin, timeVisible) {
     return LightweightCharts.createChart(get(id), {
         autoSize: true,
         layout: {background: {color: "#101824"}, textColor: "#aebbd0", fontFamily: "Segoe UI, sans-serif"},
         grid: {vertLines: {visible: false}, horzLines: {color: "#202b3d"}},
-        rightPriceScale: {borderColor: "#273347", minimumWidth: 92, scaleMargins: {top: 0.07, bottom: bottomMargin}},
+        rightPriceScale: {borderColor: "#273347", minimumWidth: scaleWidth,
+            scaleMargins: {top: 0.07, bottom: bottomMargin}},
         crosshair: {mode: LightweightCharts.CrosshairMode.Normal},
         localization: {timeFormatter: time => dateFormat.format(new Date(dateKey(time)))},
         handleScale: {axisPressedMouseMove: {time: true, price: false}},
@@ -49,6 +52,21 @@ function makeChart(id, bottomMargin, timeVisible) {
 }
 const priceChart = makeChart("chart", 0.27, false);
 const volatilityChart = makeChart("volatility-chart", 0.10, true);
+const charts = [priceChart, volatilityChart];
+
+let alignmentQueued = false;
+function alignPriceScales() {
+    if (alignmentQueued) return;
+    alignmentQueued = true;
+    requestAnimationFrame(() => {
+        alignmentQueued = false;
+        const widest = Math.max(...charts.map(chart => chart.priceScale("right").width()));
+        if (widest <= scaleWidth) return;
+        scaleWidth = widest;
+        for (const chart of charts) chart.priceScale("right").applyOptions({minimumWidth: scaleWidth});
+    });
+}
+for (const chart of charts) chart.timeScale().subscribeSizeChange(alignPriceScales);
 const quiet = {lastValueVisible: false, priceLineVisible: false};
 const candles = priceChart.addCandlestickSeries({
     ...quiet,
@@ -82,6 +100,7 @@ for (const [source, peer] of [[priceChart, volatilityChart], [volatilityChart, p
         if (time && empty.hidden) showLegend(barByDate.get(dateKey(time)));
     });
     source.timeScale().subscribeVisibleLogicalRangeChange(range => {
+        alignPriceScales();
         if (!range || syncing || !empty.hidden) return;
         const other = peer.timeScale();
         const current = other.getVisibleLogicalRange();
@@ -117,7 +136,6 @@ function showMonth(showContext = false) {
         showEmpty("");
         syncing = true;
         try {
-            const charts = [priceChart, volatilityChart];
             for (const chart of charts) chart.priceScale("right").applyOptions({autoScale: true});
             if (singleton && !showingContext) {
                 plotBars([range.openingBar]);
@@ -133,6 +151,7 @@ function showMonth(showContext = false) {
         } finally {
             syncing = false;
         }
+        alignPriceScales();
         showLegend(range.openingBar);
     } else {
         showEmpty(month ? "No cached bars for this month." : "Select a month.");
@@ -157,13 +176,14 @@ function plotLine(chart, bars, field, options, colorFor) {
         run = [];
     }
     bars.forEach((bar, index) => {
+        if (gapStarts.has(bar.time)) finishRun();
         if (bar[field] == null) {
             finishRun();
             return;
         }
         const point = {time: bar.time, value: bar[field]};
         const next = bars[index + 1];
-        if (colorFor) point.color = colorFor(next?.[field] == null ? bar : next);
+        if (colorFor) point.color = colorFor(next?.[field] == null || gapStarts.has(next.time) ? bar : next);
         run.push(point);
     });
     finishRun();
@@ -209,15 +229,21 @@ async function load() {
         history = bars;
         through = lastChecked;
         lastDate = bars.at(-1).time;
-        trailingMissing = missing.filter(day => day > lastDate).length;
+        const reportedGaps = missing.filter(day => day >= bars[0].time);
+        trailingMissing = reportedGaps.filter(day => day > lastDate).length;
+        let gapIndex = 0;
         bars.forEach((bar, index) => {
+            if (reportedGaps[gapIndex] < bar.time) {
+                gapStarts.add(bar.time);
+                while (reportedGaps[gapIndex] < bar.time) gapIndex++;
+            }
             const month = bar.time.slice(0, 7);
             barByDate.set(bar.time, bar);
             const range = monthRanges.get(month);
             if (range) range.last = index;
             else monthRanges.set(month, {first: index, last: index, openingBar: bar});
         });
-        for (const day of missing) {
+        for (const day of reportedGaps) {
             const month = day.slice(0, 7);
             missingByMonth.set(month, (missingByMonth.get(month) || 0) + 1);
         }
