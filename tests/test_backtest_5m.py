@@ -87,7 +87,7 @@ def test_rejects_mismatched_cache_identity(runner, replay_files, ticker, contrac
 
 def test_config_defaults_and_validation(runner, tmp_path):
     cfg = runner.load_settings(Path("config/SPY.toml"))
-    assert (cfg.entry2.enabled, cfg.entry2.entry_atr_buffer) == (False, 0.25)
+    assert (runner.Entry2Settings().enabled, runner.Entry2Settings().entry_atr_buffer) == (False, 0.25)
     assert (cfg.entry.entry1_start_time, cfg.entry.entry1_end_time) == (time(9, 30), time(9, 40))
     assert runner.EntrySettings().entry_atr_buffer == 0.25
     assert (cfg.account.starting_balance, cfg.account.risk_pct, cfg.account.cash_cap) == (100000, 1, 1)
@@ -148,6 +148,122 @@ def test_entry2_rejects_invalid_settings(runner, replay_files, value):
     config.write_text(config.read_text() + f"[entry2]\n{value}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="entry2|Entry window|five-minute New York"):
         runner.load_settings(config)
+
+
+@pytest.mark.parametrize(("entry3_table", "entry2_enabled", "numbers"), [
+    ("", False, [1]), ("[entry3]\nenabled=false\n", True, [1, 2]),
+    ("[entry3]\nenabled=true\n", False, [1, 3]), ("[entry3]\nenabled=true\n", True, [1, 2, 3]),
+])
+def test_entry3_config_and_scenarios(runner, replay_files, entry3_table, entry2_enabled, numbers):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + f"[entry2]\nenabled={str(entry2_enabled).lower()}\n" + entry3_table,
+                      encoding="utf-8")
+    settings = replace(runner.load_settings(config), exit4=True, exit5=True)
+    assert (settings.entry3.enabled, settings.entry3.ema_period, settings.entry3.atr_sma_period,
+            settings.entry3.entry_atr_buffer) == (3 in numbers, 20, 60, 0.25)
+    result = runner.run(settings)
+    managed = [case for case in result["scenarios"] if case["exit_mode"] == "trailing_stop"]
+    assert [case["id"] for case in managed] == ([f"entry{number}" for number in numbers] if len(numbers) > 1 else []) + ["trailing_stop"]
+    assert managed[-1]["entry_numbers"] == numbers
+    entry_names = "_".join(f"entry{number}" for number in numbers)
+    assert runner.output_path(None, settings, result["coverage"]).name.startswith(f"SPY_5m_{entry_names}_2025")
+
+
+@pytest.mark.parametrize("value", ["enabled=1", "ema_period=0", "ema_period=2.5", "atr_sma_period=-1",
+                                   "atr_sma_period=true", "entry_atr_buffer=-0.01", "entry_atr_buffer=inf"])
+def test_entry3_rejects_invalid_settings(runner, replay_files, value):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + f"[entry3]\n{value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="entry3"):
+        runner.load_settings(config)
+
+
+def entry3_daily_rows(prior):
+    history = sessions(prior - timedelta(days=45), prior)[-24:]
+    rows = {str(session.date): {"time": str(session.date), "open": 100, "high": 110, "low": 90,
+                               "close": 101, "volume": 100, "upper": 101, "lower": 98} for session in history}
+    rows[str(history[-2].date)]["close"] = 100
+    rows[str(prior)]["close"] = 102
+    return rows, history
+
+
+@pytest.mark.parametrize(("condition", "qualifies"), [
+    ("flip", True), ("equality", False), ("already_green", False), ("neutral", False),
+    ("flat_red", True), ("gap", False), ("warmup", False), ("zero", False),
+])
+def test_entry3_daily_qualification(runner, condition, qualifies):
+    prior, today = date(2025, 11, 28), date(2025, 12, 1)
+    rows, history = entry3_daily_rows(prior)
+    before = str(history[-2].date)
+    earlier = str(history[-3].date)
+    period = 2
+    if condition == "equality":
+        period = 1
+    elif condition in {"already_green", "neutral"}:
+        rows[before]["close"] = 102 if condition == "already_green" else 101
+        rows[str(prior)]["close"] = 103
+    elif condition == "flat_red":
+        rows[earlier]["close"] = 99.5  # EMA(2) falls to 100, then stays red at exactly 100.
+    elif condition == "gap":
+        del rows[earlier]
+    elif condition == "warmup":
+        period = 20
+    elif condition == "zero":
+        for row in rows.values():
+            row.update(open=100, high=100, low=100, close=100)
+    settings = runner.Entry3Settings(enabled=True, ema_period=2, atr_sma_period=period)
+    rows[str(today)] = {"open": 90, "high": 200, "low": 50, "close": 70}
+    stats, _ = runner._daily_context(rows, today, (), 0.01, entry3=settings)
+    ratio = stats[str(today)].get("entry3_atr_close_ratio")
+    assert (ratio is not None) is qualifies
+    if qualifies:
+        assert ratio < 1
+    rows[str(today)]["close"] = 195
+    changed, _ = runner._daily_context(rows, today, (), 0.01, entry3=settings)
+    assert changed[str(today)] == stats[str(today)]
+
+
+def test_entry3_prior_at_publication_boundary(runner, replay_files):
+    store, daily, config = replay_files
+    friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
+    rows, _ = entry3_daily_rows(friday.date)
+    rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102}
+
+    def write_daily():
+        daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
+
+    write_daily()
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET close=103 WHERE time=?", (monday.open_utc,))
+    config.write_text(config.read_text() + "[entry3]\nenabled=true\nema_period=2\natr_sma_period=2\n", encoding="utf-8")
+    settings = replace(runner.load_settings(config), exit4=True, exit5=True)
+
+    def entry3_case(data):
+        return next(case for case in data["scenarios"] if case["id"] == "entry3")
+
+    complete = runner.run(settings, monday.date, monday.date)
+    trade, = entry3_case(complete)["trades"]
+    assert (trade["entry_number"], trade["initial_stop"], trade["prior_daily"]["date"]) == (3, 101, str(friday.date))
+    assert entry3_case(complete)["events"][0]["time"] == monday.open_utc + 300
+    with store._connection(write=True) as db:
+        db.execute("UPDATE metadata SET value=? WHERE key='verified_contiguous_start'", (str(monday.date),))
+    boundary = runner.run(settings, monday.date, monday.date)
+    assert entry3_case(boundary)["events"][0] == entry3_case(complete)["events"][0]
+    assert entry3_case(boundary)["skips"] == {"atr_unavailable": 1}
+    retained, = boundary["coverage"]["retained_inputs"]
+    assert "entry3_prior_open_check" in retained["roles"]
+    assert retained["date"] == str(friday.date)
+    assert boundary["coverage"]["fingerprinted_bars"] == 42 + 78
+
+    rows[str(friday.date)].update(open=95, upper=101)
+    write_daily()
+    mismatch = runner.run(settings, monday.date, monday.date)
+    assert entry3_case(mismatch)["skips"] == {"entry3_prior_unqualified": 1}
+    with store._connection(write=True) as db:
+        db.execute("DELETE FROM bars WHERE date=?", (str(friday.date),))
+    unavailable = runner.run(settings, monday.date, monday.date)
+    assert entry3_case(unavailable)["skips"] == {"atr_unavailable": 1}
+    assert unavailable["fingerprints"]["intraday_sha256"] != boundary["fingerprints"]["intraday_sha256"]
 
 
 def seed_entry2_daily_volume(path, prior, volume=101, *, baseline=100):
