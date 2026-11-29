@@ -4,7 +4,7 @@ from datetime import date
 import pytest
 from playwright.sync_api import expect
 
-from tests.test_backtest_5m import entry3_daily_rows, replay_files, seed_entry2_daily_volume
+from tests.test_backtest_5m import entry3_daily_rows, entry4_daily_rows, replay_files, seed_entry2_daily_volume
 
 
 def capture_price(page):
@@ -393,6 +393,55 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
     expect(audit).to_contain_text("Prior Daily Upper 111.001")
     submitted = page.locator("#orders tbody tr").filter(has_text="initial stop from Daily Lower")
     expect(submitted).to_have_count(1)
+
+
+@pytest.mark.parametrize("entry3_enabled", [False, True])
+def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_path, entry3_enabled):
+    from dataclasses import replace
+
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.history_5m import sessions
+    from equity_backtest.report_5m import write_report
+
+    store, daily, config = replay_files
+    friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
+    rows, _ = entry4_daily_rows(friday.date)
+    rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102, "lower": 100}
+    snapshot = json.loads(daily.read_bytes())
+    daily.write_text(json.dumps({**snapshot, "bars": list(rows.values())}), encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET close=103 WHERE time=?", (monday.open_utc,))
+        db.execute("UPDATE bars SET high=112 WHERE time=?", (monday.open_utc + 1200,))
+    config.write_text(config.read_text() + f"[entry3]\nenabled={str(entry3_enabled).lower()}\nnext_day_entry=false\n"
+                      "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n", encoding="utf-8")
+    data = run(replace(load_settings(config), exit4=True, exit5=True, trailing_stop=True), monday.date, monday.date)
+    entry4 = next(case for case in data["scenarios"] if case["id"] == "entry4")
+    assert [trade["entry_number"] for trade in entry4["trades"]] == [4]
+    assert entry4["trades"][0]["prior_daily"]["date"] == str(friday.date)
+    output = tmp_path / "entry4.html"
+    write_report(output, data)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    names = ["Entry 1"] + (["Entry 3"] if entry3_enabled else []) + ["Entry 4", "Combined"]
+    picker = page.get_by_role("combobox", name="Entry", exact=True)
+    expect(picker.locator("option")).to_have_text(names)
+    expect(picker.locator("option:checked")).to_have_text("Combined")
+    expect(page.locator("#execution")).to_contain_text("Exit 3 applies to Entry 1")
+    picker.select_option(label="Entry 4")
+    expect(page.locator("#trades tbody td:first-child")).to_have_text("4")
+    expect(page.locator("#ending-equity")).to_have_text(f"${entry4['stats']['ending_equity']:,.2f}")
+    rules = page.locator("#execution")
+    expect(rules).to_contain_text("fast EMA(2) to turn red to green")
+    expect(rules).to_contain_text("strictly above the slow EMA(3)")
+    expect(rules).to_contain_text("starting at or after 09:30 ET")
+    expect(rules).to_contain_text("Entry 4 orders expire at the regular-session close")
+    expect(rules).to_contain_text("Exits 4 and 5")
+    expect(rules).not_to_contain_text("Exit 3")
+    expect(rules).not_to_contain_text("ATR(20)/Close")
+    audit = page.locator("#orders tbody tr").filter(has_text="Prior daily close")
+    expect(audit).to_contain_text("Fast EMA 103.609")
+    expect(audit).to_contain_text("Slow EMA 103.325")
+    expect(audit).to_contain_text("Prior Daily Upper 101")
 
 
 def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files, tmp_path):

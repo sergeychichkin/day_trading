@@ -1,6 +1,6 @@
 # Five-minute equity backtester
 
-Run Entries 1, 2, and 3 against verified local five-minute and daily data for a US-listed stock or ETF. Open the standalone HTML for the chart, Executed Trades Log and order audit. The first trade-log column, **Entry**, shows the entry number.
+Run Entries 1–4 against verified local five-minute and daily data for a US-listed stock or ETF. Open the standalone HTML for the chart, Executed Trades Log and order audit. The first trade-log column, **Entry**, shows the entry number.
 
 ## Setup on Windows
 
@@ -13,7 +13,7 @@ python -m venv .venv
 
 ## Run the replay
 
-The included SPY config enables Entries 1 and 2 and uses the installed SPY caches. Entry 3 can be enabled in the symbol config using the example below. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default report for the selected dates and enabled entries, for example `output/SPY_5m_entry1_entry2_entry3_2020-01-02_2020-12-31.html`. [SPY config](config/SPY.toml)
+The included SPY config enables Entries 1–3 and uses the installed SPY caches. Set `[entry4].enabled = true` to include Entry 4. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default report for the selected dates and enabled entries, for example `output/SPY_5m_entry1_entry2_entry3_entry4_2020-01-02_2020-12-31.html`. [SPY config](config/SPY.toml)
 
 When a managed replay includes multiple entries, the report opens on **Combined**. Use the **Entry** dropdown to switch between the enabled entries and **Combined**. Each view starts with the configured balance. Combined shares one account across its entries.
 
@@ -72,6 +72,19 @@ next_day_entry = true
 2. Wait for the first eligible regular five-minute candle with `close < open` that starts at or after `start_time` (default `09:30` New York time). Use a five-minute candle start from `09:30` through `15:55`. At the bear's close, calculate the buffer as `entry_atr_buffer ×` its five-minute Wilder ATR(20). Take the highest of today's regular-session high from the open through that bear plus the buffer, the preceding NYSE session's high from the daily cache plus the same buffer, and the preceding session's plotted Daily Upper as-is. Round the chosen price up to the tick and fix it as the buy stop. Allow one attempt per session.
 3. Use the lower of the order session's plotted Daily Lower and the preceding session's plotted Daily Upper. Round the selected level down to the tick and require a positive stop strictly below the entry trigger. Both levels must be valid. When verified five-minute opens are available, they must agree with the respective daily opens within 5%. An unavailable order-session Lower rejects the attempt. The audit identifies the qualifying daily close, volatility ratio, prior Daily Upper, and the level that set the stop.
 4. Use Entry 1's position sizing with the selected stop. Fix the stop and share count at submission. The order activates on the next eligible regular-session bar. With `next_day_entry = true` (the default), an unfilled order expires at 9:35 a.m. ET the next NYSE session. Set `next_day_entry = false` to expire it at today's regular-session close, including on early-close days. After a fill, the initial stop and enabled Exits 4 and 5 protect the position.
+
+### Entry 4
+
+On the preceding completed NYSE session, require the fast daily close EMA to turn red to green and finish strictly above the slow daily close EMA. The fast EMA can already be above the slow EMA before the color turn. Both averages need valid warmup. This EMA comparison replaces Entry 3's daily ATR/Close test. Entry 4 continues to use five-minute ATR for the order buffer.
+
+```toml
+[entry4]
+enabled = true
+fast_ema_period = 20
+slow_ema_period = 50
+```
+
+Entry 4 uses the buy stop, protective stop, sizing and Exits 4 and 5 described for Entry 3. It reads `start_time`, `entry_atr_buffer` and `next_day_entry` from `[entry3]`, including when Entry 3 is disabled. When enabled, Entry 4 gets a standalone report view and participates in Combined. The order audit shows both prior daily EMA values.
 
 All entries require a flat account with no working entry order to submit. When multiple entries qualify on the same bear candle, the first valid submission in entry-number order wins. A waiting entry can use a later eligible bear after an earlier order or position resolves. The candle that closes a position or rejects a working order is ineligible. The optional same-day-close and next-session-open comparisons use Entry 1 only.
 
