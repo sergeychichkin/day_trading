@@ -29,7 +29,7 @@
 </header>
 <section aria-labelledby="summary-heading">
     <div class="toolbar"><h2 id="summary-heading">Executive Performance Summary</h2>
-        <label>Exit scenario <select id="scenario"></select></label></div>
+        <label><span id="scenario-label">Exit scenario</span> <select id="scenario"></select></label></div>
     <div id="summary">
         <div class="card">Ending closed balance<strong id="ending-equity"></strong></div>
         <div class="card">Realized net P&amp;L<strong id="net-pnl"></strong></div>
@@ -37,7 +37,7 @@
         <div class="card">Max closed-balance drawdown<strong id="max-drawdown"></strong></div>
     </div>
     <div class="scroll"><table id="scenarios">
-        <thead><tr><th>Scenario</th><th>Closed trades</th><th>Realized net P&amp;L</th><th>Closed-balance return</th><th>Max closed-balance drawdown</th>
+        <thead><tr><th id="scenario-heading">Scenario</th><th>Closed trades</th><th>Realized net P&amp;L</th><th>Closed-balance return</th><th>Max closed-balance drawdown</th>
             <th>Win rate</th><th>Profit factor</th><th>Closed-trade commission</th><th>Closed-trade slippage</th><th>Adverse gap vs. trigger/stop</th><th>Ambiguous</th></tr></thead>
         <tbody></tbody>
     </table></div>

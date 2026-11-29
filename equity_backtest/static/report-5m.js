@@ -12,6 +12,7 @@ const timestamp = time => stamp.format(time * 1000);
 const clockTime = time => clockTick.format(time * 1000);
 const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
 const px = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 4});
+const referencePrice = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 20});
 const count = new Intl.NumberFormat("en-US", {maximumFractionDigits: 2});
 const price = n => n == null ? "—" : px.format(n);
 const money = n => usd.format(n);
@@ -97,7 +98,9 @@ const tradeMarkers = new Map();
 const tradeChartSessions = [...Object.values(data.months).flat(), ...(data.chart_context ?? [])]
     .sort((a, b) => a.date.localeCompare(b.date));
 const tradeSessionsAfter = data.trade_chart_sessions_after ?? 20;
-let active = data.scenarios[0];
+const compareEntries = data.scenarios.some(item => item.id === "entry2");
+const reportCases = compareEntries ? data.scenarios.filter(item => item.exit_mode === "trailing_stop") : data.scenarios;
+let active = compareEntries ? reportCases.find(item => item.id === "trailing_stop") : reportCases[0];
 
 intraday.subscribeClick(({hoveredObjectId}) => {
     const marker = tradeMarkers.get(hoveredObjectId);
@@ -125,9 +128,9 @@ function legend(time) {
     if (!item) return;
     legendTime = time;
     const {bar, session} = item;
+    const volumeRatio = bar.volume_sma_20 > 0 ? `${(bar.volume / bar.volume_sma_20).toFixed(2)}×` : "—";
     const text = [timestamp(time), `O ${price(bar.open)}`, `H ${price(bar.high)}`, `L ${price(bar.low)}`,
-        `C ${price(bar.close)}`, `Vol ${count.format(bar.volume)} ${data.coverage.volume_unit}`,
-        `Vol SMA(20) ${price(bar.volume_sma_20)}`, `VWAP ${price(bar.vwap)}`,
+        `C ${price(bar.close)}`, `Volume Ratio ${volumeRatio}`, `VWAP ${price(bar.vwap)}`,
         `Upper ${price(session.upper)}`, `Lower ${price(session.lower)}`];
     for (const overlay of atrOverlays) {
         if (!overlay.checkbox.checked) continue;
@@ -163,8 +166,13 @@ function drawEvents(month, lastMonth) {
             const adjustment = event.adjustment;
             const intradayAdjustment = adjustment && (adjustment.source ?? 3) === 3;
             const trigger = adjustment && scopedBars.get(adjustment.candle_time);
-            const chartTime = intradayAdjustment && trigger ? adjustment.candle_time : event.time;
+            const openingCheck = event.prior_signal_time != null;
+            const chartTime = openingCheck ? event.time - STEP
+                : intradayAdjustment && trigger ? adjustment.candle_time : event.time;
             let detail = `${entryLabel(event)} · ${event.detail}`;
+            if (openingCheck) {
+                detail += ` · Prior high-volume bull ${timestamp(event.prior_signal_time)} ET · Prior Daily Upper ${referencePrice.format(event.prior_upper)}`;
+            }
             if (adjustment) {
                 const triggerLabel = intradayAdjustment ? "Triggering candle" : "Triggering daily close";
                 detail += ` · ${triggerLabel} ${timestamp(adjustment.candle_time)} · Effective ${timestamp(adjustment.effective_time)}`;
@@ -429,7 +437,8 @@ function drawTradeLog() {
     const body = tradeTable.tBodies[0];
     body.replaceChildren();
     if (!active.trades.length) {
-        addRow(body, ["No trades for this exit scenario"]).cells[0].colSpan = tradeHeaders.length;
+        addRow(body, [compareEntries ? "No trades for this entry selection" : "No trades for this exit scenario"])
+            .cells[0].colSpan = tradeHeaders.length;
         return;
     }
     const trades = sortedTradeHeader ? [...active.trades].sort(compareTrades) : active.trades;
@@ -471,16 +480,21 @@ function drawOpenPosition() {
 }
 
 function drawScenario() {
-    active = data.scenarios.find(item => item.id === get("scenario").value) ?? data.scenarios[0];
+    active = reportCases.find(item => item.id === get("scenario").value) ?? reportCases[0];
+    const entry1Active = active.entry_numbers?.includes(1) ?? true;
     const entry2Active = active.entry_numbers?.includes(2);
-    const secondWindow = entry2Active ? ` · Entry 2 bull window ${entry2.start_time}–${entry2.end_time} ET`
+    const firstWindow = entry1Active ? ` · Entry 1 bull window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
+    const secondWindow = entry2Active ? ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
         + ` · Volume Ratio > ${entry2.min_volume_ratio}×` : "";
-    get("parameters").textContent = `${c.start} through ${c.end} · Entry 1 bull window ${entry.entry1_start_time}–${entry.entry1_end_time} ET`
+    get("parameters").textContent = `${c.start} through ${c.end}` + firstWindow
         + secondWindow + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
-    get("execution").textContent = entry1Execution + (entry2Active
-        ? `Entry 2 uses the session high plus ${entry2.entry_atr_buffer} × ATR(20) for the buy stop and the session low minus ${entry2.stop_atr_buffer} × ATR(20) for the initial stop, both set at the bear close. `
-            + "Entry 1 wins if both entries qualify on the same bear candle. " : "") + orderExecution
-        + (active.id === "trailing_stop" ? exit3Summary + dailyExitSummary : "");
+    get("execution").textContent = (entry1Active ? entry1Execution : "") + (entry2Active
+        ? "Entry 2 requires a high-volume bull candle in the prior-session window and a prior close above that session's Daily Upper. "
+            + "Today's first five-minute candle must have a low above that Upper. The first eligible bear, including the opening candle, can submit once. "
+            + `The buy stop uses today's high so far plus ${entry2.entry_atr_buffer} × ATR(20). `
+            + "The initial stop uses the previous session's Daily Upper. " : "")
+        + (entry1Active && entry2Active ? "Entry 1 wins if both entries qualify on the same bear candle. " : "")
+        + orderExecution + (compareEntries || active.id === "trailing_stop" ? exit3Summary + dailyExitSummary : "");
     const stats = active.stats;
     get("ending-equity").textContent = money(stats.ending_equity);
     get("net-pnl").textContent = money(stats.net_pnl);
@@ -488,7 +502,7 @@ function drawScenario() {
     get("max-drawdown").textContent = pct(stats.max_drawdown_pct);
     get("selected-equity").textContent = `${active.label} closed balance`;
     [...get("scenarios").tBodies[0].rows].forEach((row, i) =>
-        row.classList.toggle("active-scenario", data.scenarios[i] === active));
+        row.classList.toggle("active-scenario", reportCases[i] === active));
     equityLine.setData(active.equity);
     let peak = data.settings.account.starting_balance;
     drawdownLine.setData(active.equity.map(({time, value}) => {
@@ -497,8 +511,17 @@ function drawScenario() {
     }));
     equity.timeScale().fitContent();
     drawdown.timeScale().fitContent();
-    const skips = Object.entries(active.skips).map(([key, value]) => `${key.replaceAll("_", " ")}: ${count.format(value)}`);
-    get("skips").textContent = skips.length ? `New-entry skips (${active.label}) · ${skips.join(" · ")}` : "";
+    const skipGroups = active.skips_by_entry
+        ? Object.entries(active.skips_by_entry).map(([number, reasons]) => [`Entry ${number}`, reasons])
+        : [[active.label, active.skips]];
+    const skips = get("skips");
+    skips.replaceChildren();
+    for (const [label, reasons] of skipGroups) {
+        const counts = Object.entries(reasons).map(([key, value]) => `${key.replaceAll("_", " ")}: ${count.format(value)}`);
+        if (!counts.length) continue;
+        if (skips.hasChildNodes()) skips.append(document.createElement("br"));
+        skips.append(`New-entry skips (${label}) · ${counts.join(" · ")}`);
+    }
     drawTradeLog();
     drawOpenPosition();
     const pending = active.pending_entry;
@@ -511,7 +534,11 @@ function drawScenario() {
     drawMonth(months.includes(previous) ? previous : data.coverage.end.slice(0, 7));
 }
 
-for (const item of data.scenarios) {
+if (compareEntries) {
+    get("scenario-label").textContent = "Entry";
+    get("scenario-heading").textContent = "Entry";
+}
+for (const item of reportCases) {
     get("scenario").add(new Option(item.label, item.id));
     const stats = item.stats;
     addRow(get("scenarios").tBodies[0], [item.label, count.format(stats.trades), money(stats.net_pnl),
@@ -519,6 +546,7 @@ for (const item of data.scenarios) {
         money(stats.slippage), money(stats.gap_slippage), count.format(stats.ambiguous),
     ]);
 }
+get("scenario").value = active.id;
 get("ticker").textContent = data.ticker;
 const {entry, entry2, account} = data.settings;
 const c = data.coverage;

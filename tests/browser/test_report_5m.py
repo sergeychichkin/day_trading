@@ -1,6 +1,7 @@
 import json
 from datetime import date
 
+import pytest
 from playwright.sync_api import expect
 
 from tests.test_backtest_5m import replay_files
@@ -179,7 +180,9 @@ def test_report_switches_exit_modes_and_charts_trade_and_tail_exit(page, replay_
     expect(page.locator("#trade-chart")).to_be_in_viewport()
     expect(page.locator("#chart-legend")).to_contain_text("Upper 101.00")
     expect(page.locator("#chart-legend")).to_contain_text("Nov 28, 2025")
-    expect(page.locator("#chart-legend")).to_contain_text("Vol 10 shares")
+    expect(page.locator("#chart-legend")).to_contain_text("Volume Ratio 1.00×")
+    expect(page.locator("#chart-legend")).not_to_contain_text("Vol 10 shares")
+    expect(page.locator("#chart-legend")).not_to_contain_text("Vol SMA(20)")
     assert "Buy" in page.evaluate("spyMarkers.map(marker => marker.text)")
     trigger = data["scenarios"][1]["trades"][0]["initial_stop"]
     assert any(len(points) > 1 and all(point["value"] == trigger for point in points) and options["lineStyle"] == 2
@@ -265,6 +268,67 @@ def test_trade_log_sorts_numbers_text_dates_and_missing_values(page, replay_file
     page.locator("#scenario").select_option("next_session_open")
     expect(page.locator("#parameters")).not_to_contain_text("Entry 2")
     expect(sessions).to_have_text([last, first])
+
+
+@pytest.mark.parametrize("overnight", [False, True])
+def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_path, overnight):
+    from dataclasses import replace
+
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.history_5m import sessions
+    from equity_backtest.report_5m import write_report
+
+    store, daily, config = replay_files
+    wednesday, friday, monday = sessions(date(2025, 11, 26), date(2025, 12, 1))
+    snapshot = json.loads(daily.read_bytes())
+    next(bar for bar in snapshot["bars"] if bar["time"] == str(wednesday.date))["upper"] = 101.00999
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=106,close=104,volume=100 WHERE time=?", (wednesday.open_utc + 3600,))
+        db.execute("UPDATE bars SET high=105,close=104 WHERE time=?", (wednesday.close_utc - 300,))
+        db.execute("UPDATE bars SET open=102,high=104,low=102,close=102,wap=103 WHERE date=?",
+                   (str(friday.date),))
+        db.execute("UPDATE bars SET close=103 WHERE time=?", (friday.open_utc,))
+        bear = friday.close_utc - 300 if overnight else friday.open_utc + 300
+        db.execute("UPDATE bars SET open=104,high=105,close=103 WHERE time=?", (bear,))
+        if overnight:
+            db.execute("UPDATE bars SET open=107,high=110,low=106,close=107,wap=107 WHERE time=?", (monday.open_utc,))
+        else:
+            db.execute("UPDATE bars SET high=110 WHERE time=?", (friday.open_utc + 600,))
+        stop_bar = monday.open_utc + 300 if overnight else monday.open_utc
+        db.execute("UPDATE bars SET open=95,low=94 WHERE time=?", (stop_bar,))
+    config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
+    settings = replace(load_settings(config), trailing_stop=True)
+    data = run(settings, friday.date, monday.date)
+    cases = {case["id"]: case for case in data["scenarios"]}
+    assert cases["entry1"]["trades"] == cases["trailing_stop"]["trades"]
+    assert [trade["entry_number"] for trade in cases["entry1"]["trades"]] == [1]
+    assert [trade["entry_number"] for trade in cases["entry2"]["trades"]] == [2]
+    output = tmp_path / "entry-selector.html"
+    write_report(output, data)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    picker = page.get_by_role("combobox", name="Entry", exact=True)
+    expect(picker.locator("option")).to_have_text(["Entry 1", "Entry 2", "Combined"])
+    expect(picker.locator("option:checked")).to_have_text("Combined")
+    for label, case_id, entry in (("Entry 1", "entry1", "1"), ("Entry 2", "entry2", "2"),
+                                 ("Combined", "trailing_stop", "1")):
+        picker.select_option(label=label)
+        expect(page.locator("#trades tbody td:first-child")).to_have_text(entry)
+        expect(page.locator("#ending-equity")).to_have_text(f"${cases[case_id]['stats']['ending_equity']:,.2f}")
+        expect(page.locator("#selected-equity")).to_contain_text(label)
+    picker.select_option(label="Entry 2")
+    expect(page.locator("#parameters")).not_to_contain_text("Entry 1 bull window")
+    expect(page.locator("#execution")).to_contain_text("first eligible bear")
+    page.locator("#month").select_option("2025-11")
+    audit = page.locator("#orders tbody tr").filter(has_text="Prior high-volume bull")
+    expect(audit).to_contain_text("Nov 26, 2025, 10:30")
+    expect(audit).to_contain_text("Prior Daily Upper 101.00999")
+    expect(page.locator("#trades tbody td").nth(5)).to_have_text("101.00")
+    signal = "Nov 28, 2025, 09:30" if overnight else "09:30"
+    expect(page.locator("#trades tbody td").nth(2)).to_have_text(signal)
+    page.get_by_role("button", name="Show entry", exact=True).click()
+    expect(page.locator("#selected-trade")).to_contain_text("Entry 2")
 
 
 def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files, tmp_path):
@@ -412,8 +476,10 @@ def test_report_two_months_and_independent_overlays(page, replay_files, tmp_path
     page.mouse.up()
     page.wait_for_function("index => spyPriceChart.timeScale().getVisibleLogicalRange().to > index", arg=boundary)
     expect(picker).to_have_value("2025-11")
+    page.mouse.move(0, 0)
     picker.select_option("2025-12")
     assert page.evaluate("spyCandles[0].time") == december[0]["open_utc"]
+    expect(page.locator("#chart-legend")).to_contain_text("Volume Ratio 3.48×")
     assert page.evaluate("""() => spyPriceLines[spyPriceLineOptions.findLastIndex(
         o => o.title === 'Volume SMA(20)')][0].value""") == december[0]["bars"][0]["volume_sma_20"]
 
@@ -589,3 +655,31 @@ def test_report_labels_skips_as_new_entry_outcomes(page, replay_files, tmp_path)
     write_report(output, payload)
     page.goto(output.as_uri())
     expect(page.locator("#skips")).to_contain_text("New-entry skips")
+
+
+def test_combined_report_shows_both_skips_from_one_session(page, replay_files, tmp_path):
+    from dataclasses import replace
+
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.report_5m import write_report
+
+    _, daily, config = replay_files
+    day = date(2025, 11, 28)
+    snapshot = json.loads(daily.read_bytes())
+    next(bar for bar in snapshot["bars"] if bar["time"] == str(day)).pop("upper")
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
+    payload = run(replace(load_settings(config), trailing_stop=True), day, day)
+    combined = next(case for case in payload["scenarios"] if case["id"] == "trailing_stop")
+    assert combined["skips_by_entry"] == {
+        "1": {"daily_upper_unavailable": 1},
+        "2": {"entry2_prior_unqualified": 1},
+    }
+    output = tmp_path / "combined-skips.html"
+    write_report(output, payload)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    skips = page.locator("#skips")
+    expect(skips).to_contain_text("New-entry skips (Entry 1) · daily upper unavailable: 1")
+    expect(skips).to_contain_text("New-entry skips (Entry 2) · entry2 prior unqualified: 1")
+    expect(skips.locator("br")).to_have_count(1)

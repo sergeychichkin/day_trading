@@ -246,110 +246,119 @@ def entered_wednesday(replay):
     return trail(replay, {4: (103, 105, 99, 103)}, day=date(2025, 11, 26)).position
 
 
-def entry2_day(replay, overrides, averages, *, day=date(2025, 11, 26), volume=100,
-               entry2=None, upper=None, lower=None, atrs=None, **state):
+def entry2_day(replay, overrides, *, day=date(2025, 11, 26), prior_upper=100.009,
+               upper=None, lower=None, atrs=None, **state):
     session, bars = tape(overrides, day)
-    for index in averages:
-        bars[index] = replace(bars[index], volume=volume)
-    aligned = [averages.get(index) for index in range(len(bars))]
+    prior_day, = sessions(date(2025, 11, 25), date(2025, 11, 25))
+    prior = replay.Entry2Prior(prior_upper, prior_day.open_utc + 3600) if prior_upper is not None else None
     return replay.replay_day(
         session, bars, atrs or [1.01] * len(bars), upper, 100000,
         replay.EntrySettings(), replay.AccountSettings(), "trailing_stop", session_lower=lower,
-        entry2=entry2 or replay.Entry2Settings(enabled=True), volume_averages=aligned, **state,
+        entry2=replay.Entry2Settings(enabled=True), entry2_prior=prior,
+        entry1_enabled=upper is not None, **state,
     )
 
 
 @pytest.mark.parametrize(("index", "volume", "sma", "qualifies"), [
     (11, 100, 15, False), (12, 100, 15, True), (60, 100, 15, True), (61, 100, 15, False),
-    (12, 95, 19, False), (12, 95.01, (19 * 15 + 95.01) / 20, True),
+    (12, 27.44, 5.488, False), (12, 95.01, (19 * 15 + 95.01) / 20, True),
     (12, 100, None, False), (12, 100, 0, False),
 ])
-def test_entry2_volume_and_bear_window(replay, index, volume, sma, qualifies):
-    result = entry2_day(replay, {index: (100, 103, 99, 102), index + 2: (102, 103, 99, 100)},
-                        {index: sma}, volume=volume)
-    assert bool(result.pending_entry) == qualifies
-    if qualifies:
-        assert result.pending_entry.bear_time - result.pending_entry.signal_time == 600
+def test_qualify_entry2_prior_window_and_strict_threshold(replay, index, volume, sma, qualifies):
+    _, bars = tape({index: (100, 103, 99, 102), 77: (100, 103, 99, 102)})
+    bars[index] = replace(bars[index], volume=volume)
+    averages = [sma if offset == index else None for offset in range(len(bars))]
+    result = replay.qualify_entry2_prior(bars, averages, 101, replay.Entry2Settings(enabled=True))
+    assert result == (replay.Entry2Prior(101, bars[index].time) if qualifies else None)
 
 
-def test_entry2_order_uses_bear_close_range_and_atr(replay):
-    result = entry2_day(replay, {0: (100, 105, 98, 100), 12: (100, 104, 99, 102),
-                                 13: (102, 105, 96, 100), 14: (101, 105, 95, 100)},
-                        {12: 15})
+@pytest.mark.parametrize(("upper", "close", "qualifies"), [(None, 102, False), (101, 101, False), (101, 102, True)])
+def test_qualify_entry2_prior_requires_final_close_above_valid_upper(replay, upper, close, qualifies):
+    session, bars = tape({12: (100, 103, 99, 102), 41: (100, 103, 99, close)}, day=date(2025, 11, 28))
+    assert bars[-1].time == session.close_utc - 300
+    bars[12] = replace(bars[12], volume=100)
+    averages = [15 if index == 12 else None for index in range(len(bars))]
+    result = replay.qualify_entry2_prior(bars, averages, upper, replay.Entry2Settings(enabled=True))
+    assert bool(result) == qualifies
+
+
+def test_entry2_first_bear_can_be_opening_candle(replay):
+    session, _ = tape()
+    result = entry2_day(replay, {0: (104, 105, 100.02, 103)})
     order = result.pending_entry
-    assert (order.entry_number, order.trigger, order.stop, order.shares) == (2, 105.26, 95.74, 105)
+    assert (order.entry_number, order.trigger, order.stop, order.shares) == (2, 105.26, 100.00, 190)
     assert order.budget == 100000
-    assert order.activation_time == order.bear_time + 300
+    assert order.activation_time == session.open_utc + 300
+    assert order.signal_time == order.bear_time == session.open_utc
+    signal = result.events[0]
+    assert signal.time == order.activation_time
+    assert signal.prior_signal_time < session.open_utc
+    assert signal.prior_upper == 100.009
 
 
-def test_entry2_initial_stop_respects_exact_tick_with_wilder_atr(replay):
-    from equity_backtest.execution import WilderATR
-
-    _, bars = tape()
-    prices = dict.fromkeys(range(len(bars)), (100.02, 100.04, 100.0, 100.02))
-    prices[20] = (100.01, 100.04, 100.0, 100.03)
-    prices[21] = (100.03, 100.04, 100.0, 100.01)
-    _, bars = tape(prices)
-    indicator = WilderATR(20)
-    result = entry2_day(replay, prices, {20: 15}, atrs=[indicator.update(bar) for bar in bars])
-    assert (result.pending_entry.trigger, result.pending_entry.stop) == (100.05, 99.99)
-
-
-@pytest.mark.parametrize(("vwap", "lower", "winner"), [(103, 98, 1), (100, 98, 2), (103, None, 2)])
-def test_entry_priority_and_fresh_setups(replay, vwap, lower, winner):
-    day = date(2025, 11, 26)
-    session, bars = tape({2: (100, 104, 99, 103), 3: (100, 104, 99, 100),
-                          4: (104, 105, 98, 100)}, day)
-    bars = [replace(bar, wap=min(bar.high, vwap)) for bar in bars]
-    bars[2] = replace(bars[2], volume=100)
-    averages = [15 if index == 2 else None for index in range(len(bars))]
-    result = replay.replay_day(
-        session, bars, [1.01] * len(bars), 101, 100000, replay.EntrySettings(),
-        replay.AccountSettings(), "trailing_stop", session_lower=lower,
-        entry2=replay.Entry2Settings(enabled=True, start_time=time(9, 30)), volume_averages=averages,
-    )
-    assert result.pending_entry.entry_number == winner
-    assert [event.entry_number for event in result.events if event.action == "submitted"] == [winner]
-
-
-def test_entry2_rearms_after_rejection_and_stop(replay):
-    session, bars = tape()
-    atrs = [1.01] * len(bars)
-    atrs[13] = None
-    result = entry2_day(replay, {
-        12: (100, 103, 99, 102), 13: (102, 103, 96, 100),
-        14: (100, 104, 98, 103), 15: (103, 104, 98, 100),
-        16: (100, 110, 95, 106), 17: (100, 106, 98, 105), 18: (105, 106, 98, 100),
-    }, {12: 15, 14: 15, 16: 15, 17: 15}, atrs=atrs)
-    submitted = [event for event in result.events if event.action == "submitted"]
-    assert [event.trigger for event in submitted] == [104.26, 110.26]
-    assert result.pending_entry.stop == 94.74
-    assert [event.time for event in result.events if event.action == "signal"] == [
-        session.open_utc + index * 300 for index in (13, 15, 18)
-    ]
-    assert result.completed_trades[0].entry_number == 2
-
-
-@pytest.mark.parametrize("fill", [True, False])
-def test_entry2_overnight_occupancy_and_exit_source(replay, fill):
-    friday, monday, tuesday = date(2025, 11, 28), date(2025, 12, 1), date(2025, 12, 2)
-    result = entry2_day(replay, {12: (100, 103, 99, 102), 13: (102, 103, 97, 100)}, {12: 15}, day=friday)
-    next_session, _ = tape(day=monday)
-    result = entry2_day(replay, {
-        0: (100, 104 if fill else 103, 98, 102), 1: (102, 105, 98, 104),
-        2: (104, 105, 98, 102), 3: (102, 106, 98, 105),
-    }, {0: 15, 1: 15}, day=monday, pending_entry=result.pending_entry,
-        entry2=replay.Entry2Settings(enabled=True, start_time=time(9, 30)))
-    if fill:
-        assert result.position.entry_time == next_session.open_utc
-        assert not any(event.action == "signal" for event in result.events)
-        closed = entry2_day(replay, {}, {}, day=tuesday, position=result.position,
-                            opening_stop_candidates=(replay.StopCandidate(4, next_session.close_utc, 101),))
-        trade, = closed.completed_trades
-        assert (trade.entry_number, trade.stop_source) == (2, 4)
+@pytest.mark.parametrize("low", [100, 100.009, 100.02])
+def test_entry2_waits_until_account_is_free(replay, low):
+    friday, monday = date(2025, 11, 28), date(2025, 12, 1)
+    carried = entry2_day(replay, {0: (110, 111, 101, 109)}, day=friday).pending_entry
+    session, _ = tape(day=monday)
+    result = entry2_day(replay, {0: (105, 110, low, 104), 1: (104, 106, 101, 103)},
+                        day=monday, pending_entry=carried)
+    assert [event.time for event in result.events] == sorted(event.time for event in result.events)
+    expired, = [event for event in result.events if event.action == "expired"]
+    assert expired.time == session.open_utc + 300
+    if low > 100.009:
+        assert result.pending_entry.bear_time == session.open_utc + 300
+        assert result.pending_entry.trigger == 110.26
+        assert result.pending_entry.signal_time == session.open_utc
     else:
-        assert result.position.entry_time == next_session.open_utc + 900
-        assert result.position.signal_time == next_session.open_utc + 300
+        assert result.pending_entry is None
+        assert result.skip_reason == "entry2_opening_low_not_above_prior_upper"
+
+
+def test_entry1_wins_entry2_tie(replay):
+    result = entry2_day(replay, {
+        0: (103, 104, 101, 104), 1: (104, 105, 102, 103),
+        2: (105, 106, 97, 103), 3: (104, 110, 102, 103),
+    }, upper=101, lower=98)
+    assert [event.entry_number for event in result.events if event.action == "submitted"] == [1, 2]
+    assert result.completed_trades[0].entry_number == 1
+    assert result.pending_entry.trigger == 110.26
+
+
+def test_entry2_rejected_submission_consumes_attempt(replay):
+    _, bars = tape()
+    result = entry2_day(replay, {0: (104, 105, 101, 103), 1: (105, 107, 102, 103)},
+                        atrs=[None] + [1.01] * (len(bars) - 1))
+    assert [event.action for event in result.events] == ["signal", "rejected"]
+    assert result.skip_reason == "atr_unavailable"
+
+
+def test_combined_records_the_same_skip_for_both_entries(replay):
+    _, bars = tape()
+    result = entry2_day(replay, {
+        0: (103, 104, 101, 104), 1: (104, 105, 102, 103),
+    }, upper=101, lower=98, atrs=[1.01, None] + [1.01] * (len(bars) - 2))
+    assert result.skip_reasons == {1: "atr_unavailable", 2: "atr_unavailable"}
+    assert [(event.entry_number, event.action) for event in result.events if event.action == "rejected"] == [
+        (1, "rejected"), (2, "rejected"),
+    ]
+
+
+def test_entry2_overnight_fill_preserves_entry_identity_and_exit_source(replay):
+    friday = date(2025, 11, 28)
+    order = entry2_day(replay, {41: (104, 105, 101, 103), 0: (103, 104, 101, 104),
+                              1: (103, 104, 101, 104), 3: (103, 104, 101, 104)}, day=friday).pending_entry
+    monday, _ = tape(day=date(2025, 12, 1))
+    assert order.activation_time == monday.open_utc
+    assert order.expiry_time == monday.open_utc + 300
+    held = entry2_day(replay, dict.fromkeys(range(78), (106, 107, 104, 106)),
+                      day=monday.date, prior_upper=None, pending_entry=order).position
+    assert held.entry_time == monday.open_utc and held.entry_number == 2
+    exited = entry2_day(replay, {}, day=date(2025, 12, 2), prior_upper=None, position=held,
+                       opening_stop_candidates=(replay.StopCandidate(4, monday.close_utc, 103),))
+    trade, = exited.completed_trades
+    assert (trade.entry_number, trade.stop_source, trade.initial_stop) == (2, 4, 100)
+    assert trade.signal_time == tape(day=friday)[0].open_utc
 
 
 def test_exit3_ignores_first_three_bars_and_raises_once(replay):

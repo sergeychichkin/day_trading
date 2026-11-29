@@ -30,7 +30,31 @@ class Entry2Settings:
     end_time: time = time(14, 30)
     min_volume_ratio: float = 5.0
     entry_atr_buffer: float = 0.25
-    stop_atr_buffer: float = 0.25
+
+
+@dataclass(frozen=True)
+class Entry2Prior:
+    upper: float
+    bull_time: int
+
+
+def qualify_entry2_prior(
+    bars: Sequence[FiveMinuteBar], volume_averages: Sequence[Decimal | float | None],
+    upper: float | None, settings: Entry2Settings,
+) -> Entry2Prior | None:
+    if len(bars) != len(volume_averages):
+        raise ValueError("Volume SMA and five-minute bars must be aligned for Entry 2.")
+    if not settings.enabled or not bars or upper is None or bars[-1].close <= upper:
+        return None
+    minimum_ratio = _decimal(settings.min_volume_ratio)
+    for bar, average in zip(bars, volume_averages, strict=True):
+        local = datetime.fromtimestamp(bar.time, NEW_YORK).time()
+        if local > settings.end_time:
+            break
+        if (local >= settings.start_time and bar.close > bar.open and average is not None and average > 0
+                and _decimal(bar.volume) > minimum_ratio * _decimal(average)):
+            return Entry2Prior(upper, bar.time)
+    return None
 
 
 @dataclass(frozen=True)
@@ -71,6 +95,8 @@ class OrderEvent:
     adjustment: StopAdjustment | None = None
     order_id: int | None = None
     entry_number: int = 1
+    prior_signal_time: int | None = None
+    prior_upper: float | None = None
 
 
 @dataclass(frozen=True)
@@ -142,9 +168,13 @@ class Trade:
 class DayResult:
     completed_trades: tuple[Trade, ...]
     events: list[OrderEvent]
-    skip_reason: str | None = None
+    skip_reasons: dict[int, str]
     position: OpenPosition | None = None
     pending_entry: PendingEntry | None = None
+
+    @property
+    def skip_reason(self) -> str | None:
+        return self.skip_reasons.get(2) or self.skip_reasons.get(1)
 
     @property
     def trade(self) -> Trade | None:
@@ -211,7 +241,7 @@ def _fill_entry(order, bars, offset, account, events):
     return None, None
 
 
-def _prepare_entry(number, signal, bar, atr, session_high, session_low, session_lower, rules, equity,
+def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, equity,
                    account, session, next_bar_open, events):
     submitted = bar.time + STEP
 
@@ -222,15 +252,11 @@ def _prepare_entry(number, signal, bar, atr, session_high, session_low, session_
     if atr is None or not math.isfinite(atr) or atr < 0:
         return reject("atr_unavailable", "ATR(20) not available at the bear close")
     trigger = order_price(session_high + rules.entry_atr_buffer * atr, account.tick_size, up=True)
-    if number == 1 and session_lower is None:
+    if number == 1 and stop_level is None:
         return reject("daily_lower_unavailable", "Signal session daily Lower is unavailable", trigger)
-    if number == 1:
-        tick = Fraction(str(account.tick_size))
-        stop = float((Fraction(str(session_lower)) // tick) * tick) if math.isfinite(session_lower) else None
-        stop_label = "Daily Lower"
-    else:
-        stop = order_price(session_low - rules.stop_atr_buffer * atr, account.tick_size, up=False)
-        stop_label = "Session low minus the ATR buffer"
+    tick = Fraction(str(account.tick_size))
+    stop = float((Fraction(str(stop_level)) // tick) * tick) if math.isfinite(stop_level) else None
+    stop_label = "Daily Lower" if number == 1 else "Previous session Daily Upper"
     if stop is None or not 0 < stop < trigger:
         return reject("invalid_stop", f"{stop_label} must round to a positive stop below the trigger", trigger, stop)
     shares, budget = _size(trigger, stop, equity, account)
@@ -255,28 +281,51 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                next_bar_open: int | None = None, pending_entry: PendingEntry | None = None,
                holding_day: int | None = None, exit3_enabled: bool = True, exit3_max_holding_days: int = 9,
                opening_stop_candidates: tuple[StopCandidate, ...] = (),
-               entry2: Entry2Settings | None = None, volume_averages: Sequence[float | Decimal | None] | None = None,
-               blocked_through: int | None = None) -> DayResult:
+               entry2: Entry2Settings | None = None, entry2_prior: Entry2Prior | None = None,
+               blocked_through: int | None = None, entry1_enabled: bool = True) -> DayResult:
     events: list[OrderEvent] = []
     trades: list[Trade] = []
+    entry1_reason = entry2_reason = None
 
-    def result(reason=None, open_position=None, pending=None):
-        return DayResult(tuple(trades), events, reason, open_position, pending)
+    def result(open_position=None, pending=None):
+        if opening_event is not None:
+            # An opening confirmation can share its timestamp with a submission.
+            events.insert(0, opening_event)
+            events.sort(key=lambda event: event.time)
+        skips = {number: reason for number, reason in ((1, entry1_reason), (2, entry2_reason)) if reason}
+        return DayResult(tuple(trades), events, skips, open_position, pending)
 
+    opening_event = None
     if exit_mode not in {"same_day_close", "next_session_open", "trailing_stop"}:
         raise ValueError(f"Unknown five-minute exit mode: {exit_mode}")
     if len(atrs) != len(bars):
         raise ValueError("ATR and five-minute bars must be aligned.")
     if exit_mode != "trailing_stop" or entry2 is None or not entry2.enabled:
         entry2 = None
-    if entry2 is not None and (volume_averages is None or len(volume_averages) != len(bars)):
-        raise ValueError("Volume SMA and five-minute bars must be aligned for Entry 2.")
     if exit_mode == "next_session_open" and next_open is None and pending_entry is None:
-        return result("next_open_unavailable")
+        entry1_reason = "next_open_unavailable"
+        return result()
     if position is not None and exit_mode != "trailing_stop":
         raise ValueError("Only the managed-stop scenario carries an open position.")
     if position is not None and pending_entry is not None:
         raise ValueError("An open position and a working entry order cannot coexist.")
+
+    entry2_ready = False
+    if entry2 is not None:
+        if entry2_prior is None:
+            entry2_reason = "entry2_prior_unqualified"
+        elif bars[0].low <= entry2_prior.upper:
+            entry2_reason = "entry2_opening_low_not_above_prior_upper"
+            opening_event = OrderEvent(
+                bars[0].time + STEP, "rejected", "Opening candle low did not exceed the previous session's Daily Upper",
+                entry_number=2, prior_signal_time=entry2_prior.bull_time, prior_upper=entry2_prior.upper,
+            )
+        else:
+            entry2_ready = True
+            opening_event = OrderEvent(
+                bars[0].time + STEP, "signal", "Opening candle low exceeded the previous session's Daily Upper",
+                entry_number=2, prior_signal_time=entry2_prior.bull_time, prior_upper=entry2_prior.upper,
+            )
 
     first_signal_time = session.open_utc if blocked_through is None else max(session.open_utc, blocked_through + STEP)
     if position is not None:
@@ -316,23 +365,29 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                 return result()
 
     if exit_mode == "next_session_open" and next_open is None:
-        return result("next_open_unavailable")
-    if upper is None and entry2 is None:
-        return result("daily_upper_unavailable")
+        entry1_reason = "next_open_unavailable"
+        return result()
+    if entry1_enabled and upper is None and entry2 is None:
+        entry1_reason = "daily_upper_unavailable"
+        return result()
     if equity <= 0:
-        return result("cash_unavailable")
+        if entry1_enabled:
+            entry1_reason = "cash_unavailable"
+        if entry2 is not None:
+            entry2_reason = entry2_reason or "cash_unavailable"
+        return result()
 
     daily_upper = _decimal(upper) if upper is not None else None
-    minimum_ratio = _decimal(entry2.min_volume_ratio) if entry2 is not None else None
-    signal1 = signal2 = None
+    signal1 = None
     confirmed = False
-    entry1_done = upper is None
-    reason = "daily_upper_unavailable" if entry1_done else "no_signal"
-    order_resolved = False
-    session_high, session_low = 0.0, math.inf
+    entry1_done = not entry1_enabled or upper is None
+    if entry1_enabled:
+        entry1_reason = "daily_upper_unavailable" if upper is None else "no_signal"
+    if entry2_ready:
+        entry2_reason = "no_bear"
+    session_high = 0.0
     for index, (bar, atr, (weighted, volume)) in enumerate(zip(bars, atrs, session_vwap_totals(bars), strict=True)):
         session_high = max(session_high, bar.high)
-        session_low = min(session_low, bar.low)
         if bar.time < first_signal_time:
             continue
         local = datetime.fromtimestamp(bar.time, NEW_YORK).time()
@@ -344,14 +399,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             if signal1 is not None:
                 above_upper = volume > 0 and weighted > daily_upper * volume
                 confirmed = confirmed or above_upper
-                reason = "no_bear" if confirmed else "no_vwap_confirmation"
-
-        if entry2 is not None and signal2 is None and entry2.start_time <= local <= entry2.end_time and bar.close > bar.open:
-            average = volume_averages[index]
-            if average is not None and average > 0 and _decimal(bar.volume) > minimum_ratio * _decimal(average):
-                signal2 = bar.time
-                events.append(OrderEvent(bar.time + STEP, "signal", "Bull exceeded the Volume Ratio threshold",
-                                         entry_number=2))
+                entry1_reason = "no_bear" if confirmed else "no_vwap_confirmation"
 
         if not bear:
             continue
@@ -359,20 +407,20 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         if not entry1_done and signal1 is not None and confirmed:
             entry1_done = True
             if not above_upper:
-                reason = "vwap_below_upper_at_bear"
+                entry1_reason = "vwap_below_upper_at_bear"
             else:
-                order, reason = _prepare_entry(1, signal1, bar, atr, session_high, session_low, session_lower,
-                                               entry, equity, account, session, next_bar_open, events)
-        if order is None and signal2 is not None:
-            order, reason = _prepare_entry(2, signal2, bar, atr, session_high, session_low, session_lower,
-                                           entry2, equity, account, session, next_bar_open, events)
-            signal2 = None
+                order, entry1_reason = _prepare_entry(1, signal1, bar, atr, session_high, session_lower,
+                                                     entry, equity, account, session, next_bar_open, events)
+        if order is None and entry2_ready:
+            entry2_ready = False
+            order, entry2_reason = _prepare_entry(2, bars[0].time, bar, atr, session_high, entry2_prior.upper,
+                                                  entry2, equity, account, session, next_bar_open, events)
         if order is None:
-            if entry1_done and entry2 is None:
-                return result(reason)
+            if entry1_done and not entry2_ready:
+                return result()
             continue
 
-        signal1 = signal2 = None
+        signal1 = None
         confirmed = False
         if order.activation_time >= session.close_utc:
             return result(pending=order)
@@ -381,23 +429,27 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         if fill_index is None:
             return result(pending=order)
         if position is None:
-            reason = "unaffordable_gap"
+            if order.entry_number == 1:
+                entry1_reason = "unaffordable_gap"
+            else:
+                entry2_reason = "unaffordable_gap"
             first_signal_time = bars[fill_index].time + STEP
         else:
             trade = _advance(position, session, bars, atrs, fill_index, account, exit_mode, next_open, events)
             if trade is None:
                 return result(open_position=position)
             trades.append(trade)
-            order_resolved = True
             first_signal_time = trade.exit_time + STEP
             equity = _decimal(equity) + trade.pnl
-        if entry2 is None or first_signal_time >= session.close_utc:
-            return result(None if position is not None else reason)
+        if (entry1_done and not entry2_ready) or entry2 is None or first_signal_time >= session.close_utc:
+            return result()
         if equity <= 0:
-            return result("cash_unavailable")
-    if signal2 is not None:
-        reason = "no_bear"
-    return result(None if order_resolved else reason)
+            if not entry1_done:
+                entry1_reason = "cash_unavailable"
+            if entry2_ready:
+                entry2_reason = "cash_unavailable"
+            return result()
+    return result()
 
 
 def _apply_stop(position, time, candidates, events):

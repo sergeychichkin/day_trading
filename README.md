@@ -15,6 +15,10 @@ python -m venv .venv
 
 The included [SPY config](config/SPY.toml) enables both entries and uses the installed SPY caches. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default `output/<TICKER>_5m_entry1_entry2_<start>_<end>.html` for a combined run or `output/<TICKER>_5m_entry1_<start>_<end>.html` for an Entry 1-only run.
 
+The combined report opens on **Combined**. Use the **Entry** dropdown to switch between **Entry 1**, **Entry 2**, and **Combined**. Each choice starts with its own copy of the configured balance and uses the same managed exits. The combined replay shares one account between the two entries.
+
+In **Combined**, the report counts and displays skip reasons separately for each entry, including when both skip in the same session.
+
 ```powershell
 .\.venv\Scripts\python.exe -m equity_backtest.backtest_5m --config config/SPY.toml
 .\.venv\Scripts\python.exe -m equity_backtest.backtest_5m --config config/SPY.toml --start 2020-01-01 --end 2020-12-31 --output output/SPY_5m_2020.html
@@ -45,11 +49,12 @@ Set `entry1_start_time`, `entry1_end_time` and `entry_atr_buffer` under `[entry1
 
 ### Entry 2
 
-1. A bull candle whose start is within the inclusive 10:30 a.m.–2:30 p.m. ET window starts the setup when its Volume Ratio is strictly above 5. The ratio divides the candle's volume by the 20-bar volume SMA including that candle, using the same SMA as the chart. A missing or zero SMA prevents a signal.
-2. Wait for the first bear candle later in the same regular session. It can come after the bull window. At its close, fix the buy stop at the session high so far plus 0.25 times that candle's five-minute ATR(20), rounded up to the tick. Fix the initial stop at the session low so far minus 0.25 times the same ATR, rounded down to the tick.
-3. Use Entry 1's position sizing, next-bar activation and 9:35 a.m. ET expiry the next NYSE session. Manage the position with the shared Exits 3–5. Set `enabled`, `start_time`, `end_time`, `min_volume_ratio`, `entry_atr_buffer` and `stop_atr_buffer` under `[entry2]`. A config without `[entry2]` uses Entry 1 only, as do the optional same-day-close and next-session-open comparisons.
+1. In the immediately preceding regular NYSE session, require a bull candle starting within the inclusive 10:30 a.m.–2:30 p.m. ET window with Volume Ratio strictly above 5. Use verified five-minute bars and the chart's 20-bar volume SMA, including the bull candle. Also require that session's final regular five-minute close to be strictly above its plotted Daily Upper.
+2. Today's first regular five-minute candle must have a low strictly above that same Daily Upper. If it passes, wait for the first eligible bear candle, including the opening candle if it is bearish and the account is free. An opening candle can pass the low check while the account is occupied. After that, wait until a bear candle is eligible to submit. Allow one Entry 2 order attempt per session.
+3. At the bear close, set the buy stop at today's regular-session high so far plus 0.25 times the bear candle's five-minute ATR(20), rounded up to the tick. Set the initial stop at the previous session's plotted Daily Upper, rounded down to the tick. The order audit identifies the prior bull candle and Upper.
+4. Use Entry 1's position sizing, next-bar activation and 9:35 a.m. ET expiry the next NYSE session. Manage the position with the shared Exits 3–5. Set `enabled`, `start_time`, `end_time`, `min_volume_ratio`, and `entry_atr_buffer` under `[entry2]`. An older config can include `stop_atr_buffer`, which emits a deprecation warning. A config without `[entry2]` uses Entry 1 only, as do the optional same-day-close and next-session-open comparisons.
 
-Both entries require a flat account with no working entry order. The first valid submission gets the order. Entry 1 wins if both qualify on the same bear candle. When the account is free again, a later eligible bull candle can start a fresh setup. The candle that closes a position or rejects a working order is ineligible.
+Both entries require a flat account with no working entry order to submit. The first valid submission gets the order. Entry 1 wins if both qualify on the same bear candle. Entry 2 can still wait for a later eligible bear after an Entry 1 order resolves. The candle that closes a position or rejects a working order is ineligible.
 
 ### Shared stop for Exits 3–5
 

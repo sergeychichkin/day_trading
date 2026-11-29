@@ -131,7 +131,7 @@ def test_entry2_config_and_default_output(runner, replay_files, table, enabled, 
     assert settings.entry2.enabled is enabled
     assert settings.entry2.start_time.isoformat(timespec="minutes") == start
     assert settings.entry2.min_volume_ratio == 5
-    assert settings.entry2.entry_atr_buffer == settings.entry2.stop_atr_buffer == 0.25
+    assert settings.entry2.entry_atr_buffer == 0.25
     coverage = {"start": "2025-11-28", "end": "2025-12-01"}
     assert runner.output_path(None, settings, coverage).name.startswith("SPY_5m_entry1_2025")
     combined = runner.output_path(None, replace(settings, trailing_stop=True), coverage).name
@@ -140,7 +140,7 @@ def test_entry2_config_and_default_output(runner, replay_files, table, enabled, 
 
 @pytest.mark.parametrize("value", [
     'start_time="10:31"', 'start_time="15:00"', 'enabled=1', 'min_volume_ratio=-1',
-    'min_volume_ratio=inf', 'entry_atr_buffer=true', 'stop_atr_buffer=-0.25',
+    'min_volume_ratio=inf', 'entry_atr_buffer=true',
 ])
 def test_entry2_rejects_invalid_settings(runner, replay_files, value):
     _, _, config = replay_files
@@ -149,54 +149,70 @@ def test_entry2_rejects_invalid_settings(runner, replay_files, value):
         runner.load_settings(config)
 
 
-def test_runner_entry2_uses_chart_sma_and_managed_exits(runner, replay_files):
-    from dataclasses import replace
-
+def test_runner_entry2_prior_at_publication_boundary(runner, replay_files):
     store, daily, config = replay_files
-    friday = date(2025, 11, 28)
-    session, = sessions(friday, friday)
-    daily_data = json.loads(daily.read_bytes())
-    row = next(row for row in daily_data["bars"] if row["time"] == str(friday))
-    row.pop("upper")
-    row.pop("lower")
-    daily.write_text(json.dumps(daily_data), encoding="utf-8")
+    wednesday, friday, monday = sessions(date(2025, 11, 26), date(2025, 12, 1))
     with store._connection(write=True) as db:
-        db.execute("UPDATE bars SET open=100,high=104,low=98,close=103,volume=100 WHERE time=?", (session.open_utc,))
-        db.execute("UPDATE bars SET open=103,high=104,close=101 WHERE time=?", (session.open_utc + 300,))
-        db.execute("UPDATE bars SET high=104 WHERE time=?", (session.open_utc + 1200,))
-    config.write_text(config.read_text() + '[entry2]\nenabled=true\nstart_time="09:30"\n', encoding="utf-8")
+        db.execute("UPDATE bars SET high=106,close=104,volume=100 WHERE time=?", (friday.open_utc + 3600,))
+        db.execute("UPDATE bars SET high=105,close=104 WHERE time=?", (friday.close_utc - 300,))
+        db.execute("UPDATE bars SET open=104,high=105,low=102,close=103 WHERE time=?", (monday.open_utc,))
+    config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
     settings = replace(runner.load_settings(config), trailing_stop=True)
-    pending = runner.run(settings, friday, friday)
-    assert pending["months"]["2025-11"][0]["bars"][0]["volume_sma_20"] == 14.5
-    managed = next(case for case in pending["scenarios"] if case["id"] == "trailing_stop")
-    assert managed["entry_numbers"] == [1, 2]
-    assert managed["pending_entry"]["entry_number"] == 2
-    assert all(case["entry_numbers"] == [1] for case in pending["scenarios"] if case is not managed)
+
+    def entry2_case(data):
+        return next(case for case in data["scenarios"] if case["id"] == "entry2")
+
+    complete = runner.run(settings, monday.date, monday.date)
     with store._connection(write=True) as db:
-        db.execute("UPDATE bars SET high=110 WHERE time=?", (session.open_utc + 600,))
-        db.execute("UPDATE bars SET low=90 WHERE time=?", (session.open_utc + 900,))
-    filled = runner.run(settings, friday, friday)
-    managed = next(case for case in filled["scenarios"] if case["id"] == "trailing_stop")
-    trade, = managed["trades"]
-    assert (trade["entry_number"], trade["exit_reason"]) == (2, "protective_stop")
+        db.execute("UPDATE metadata SET value=? WHERE key='verified_contiguous_start'", (str(monday.date),))
+    boundary = runner.run(settings, monday.date, monday.date)
+    assert entry2_case(complete)["events"][0] == entry2_case(boundary)["events"][0]
+    pending = entry2_case(complete)["pending_entry"]
+    assert pending["entry_number"] == 2
+    assert entry2_case(boundary)["skips"]["atr_unavailable"] == 1
+    signal = entry2_case(boundary)["events"][0]
+    assert (signal["prior_signal_time"], signal["prior_upper"]) == (friday.open_utc + 3600, 101)
+    roles = {row["date"]: row["roles"] for row in boundary["coverage"]["retained_inputs"]}
+    assert "entry2_prior_volume_seed" in roles[str(wednesday.date)]
+    assert "entry2_prior_qualification" in roles[str(friday.date)]
+    assert boundary["coverage"]["fingerprinted_bars"] == 78 + 42 + 78
+
+    mismatched = json.loads(daily.read_bytes())
+    next(row for row in mismatched["bars"] if row["time"] == str(friday.date))["open"] = 130
+    daily.write_text(json.dumps(mismatched), encoding="utf-8")
+    assert entry2_case(runner.run(settings, monday.date, monday.date))["pending_entry"] is None
+    next(row for row in mismatched["bars"] if row["time"] == str(friday.date))["open"] = 100
+    daily.write_text(json.dumps(mismatched), encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.execute("DELETE FROM bars WHERE date=?", (str(friday.date),))
+    case = entry2_case(runner.run(settings, monday.date, monday.date))
+    assert case["pending_entry"] is None
+    assert case["skips"]["entry2_prior_unqualified"] == 1
+
+
+def test_entry2_legacy_stop_buffer_warns_and_is_ignored(runner, replay_files):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + "[entry2]\nenabled=true\nstop_atr_buffer=0.4\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match="entry2.stop_atr_buffer is ignored"):
+        settings = runner.load_settings(config)
+    assert "stop_atr_buffer" not in runner._wire(settings)["entry2"]
 
 
 def test_runner_entry2_excludes_fractional_volume_at_exact_threshold(runner, replay_files):
     store, _, config = replay_files
-    friday = date(2025, 11, 28)
-    session, = sessions(friday, friday)
+    friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
     with store._connection(write=True) as db:
-        db.execute("UPDATE bars SET volume=1 WHERE date=?", (str(friday),))
-        db.execute("UPDATE bars SET volume=64.32 WHERE time=?", (session.open_utc + 19 * 300,))
+        db.execute("UPDATE bars SET volume=1 WHERE date=?", (str(friday.date),))
+        db.execute("UPDATE bars SET volume=64.32 WHERE time=?", (friday.open_utc + 19 * 300,))
         db.execute("UPDATE bars SET open=100,high=103,close=102,volume=27.44 WHERE time=?",
-                   (session.open_utc + 20 * 300,))
-        db.execute("UPDATE bars SET open=102,high=103,close=100 WHERE time=?", (session.open_utc + 21 * 300,))
-    config.write_text(config.read_text() + '[entry1]\nentry1_start_time="15:55"\nentry1_end_time="15:55"\n'
-                      '[entry2]\nenabled=true\n', encoding="utf-8")
+                   (friday.open_utc + 20 * 300,))
+        db.execute("UPDATE bars SET high=105,close=104 WHERE time=?", (friday.close_utc - 300,))
+        db.execute("UPDATE bars SET open=104,high=105,low=102,close=103 WHERE time=?", (monday.open_utc,))
+    config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
     settings = replace(runner.load_settings(config), trailing_stop=True)
-    payload = runner.run(settings, friday, friday)
-    case = next(case for case in payload["scenarios"] if case["id"] == "trailing_stop")
-    assert not any(event["entry_number"] == 2 for event in case["events"])
+    payload = runner.run(settings, friday.date, monday.date)
+    case = next(case for case in payload["scenarios"] if case["id"] == "entry2")
+    assert not case["events"]
     assert payload["months"]["2025-11"][0]["bars"][20]["volume_sma_20"] == 5.488
 
 

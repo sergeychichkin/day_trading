@@ -20,7 +20,9 @@ from pathlib import Path
 
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
-from .replay_5m import AccountSettings, Entry2Settings, EntrySettings, StopCandidate, replay_day, session_vwap_totals
+from .replay_5m import (
+    AccountSettings, Entry2Settings, EntrySettings, StopCandidate, qualify_entry2_prior, replay_day, session_vwap_totals,
+)
 from .report_5m import _validate_windows_output_name
 from .snapshot import SQLITE_SIDECARS, read_snapshot
 from .history_5m import BAR_FIELDS, STEP, FiveMinuteBar, expected_times, normalize_bar, publication, sessions
@@ -115,9 +117,13 @@ def _settings_entry(values):
 
 
 def _settings_entry2(data):
-    values = _table(data, "entry2", [field.name for field in fields(Entry2Settings)])
+    values = _table(data, "entry2", [field.name for field in fields(Entry2Settings)] + ["stop_atr_buffer"])
+    if "stop_atr_buffer" in values:
+        del values["stop_atr_buffer"]
+        warnings.warn("entry2.stop_atr_buffer is ignored. Entry 2 uses the previous session's Daily Upper.",
+                      UserWarning, stacklevel=3)
     _parse_entry_times(values, ("start_time", "end_time"))
-    for key in ("min_volume_ratio", "entry_atr_buffer", "stop_atr_buffer"):
+    for key in ("min_volume_ratio", "entry_atr_buffer"):
         if key in values:
             values[key] = _numeric(values[key], f"entry2.{key}")
             if values[key] < 0:
@@ -485,24 +491,33 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         labels["trailing_stop"] = "Exits 3–5 · Shared stop" if settings.trailing_stop and len(daily_rules) == 2 else "Managed stop"
     if not labels:
         raise ValueError("Enable at least one exit.")
-    modes = list(labels)
-    cases = [{"id": mode, "label": labels[mode], "trades": [], "events": [], "equity": [],
-              "entry_numbers": [1, 2] if mode == "trailing_stop" and settings.managed_entry2 else [1],
-              "skips": Counter(), "open_position": None, "pending_entry": None}
-             for mode in modes]
-    pending_entries = dict.fromkeys(modes)
-    blocked_through = dict.fromkeys(modes)
+    runs = [(mode, label, mode, [1]) for mode, label in labels.items()]
+    if settings.managed_entry2:
+        runs = [run for run in runs if run[0] != "trailing_stop"] + [
+            ("entry1", "Entry 1", "trailing_stop", [1]),
+            ("entry2", "Entry 2", "trailing_stop", [2]),
+            ("trailing_stop", "Combined", "trailing_stop", [1, 2]),
+        ]
+    cases = [{"id": case_id, "label": label, "exit_mode": mode, "entry_numbers": entries,
+              "trades": [], "events": [], "equity": [], "skips": Counter(),
+              **({"skips_by_entry": {str(number): Counter() for number in entries}} if len(entries) > 1 else {}),
+              "open_position": None, "pending_entry": None}
+             for case_id, label, mode, entries in runs]
+    case_ids = [case["id"] for case in cases]
+    pending_entries = dict.fromkeys(case_ids)
+    blocked_through = dict.fromkeys(case_ids)
+    positions = dict.fromkeys(case_ids)
     starting_cash = Decimal(str(settings.account.starting_balance))
     initial = float(starting_cash)
-    balances = dict.fromkeys(modes, starting_cash)
+    balances = dict.fromkeys(case_ids, starting_cash)
     months, benchmark = {}, []
     chart_context = []
     digest = hashlib.sha256()
     atr = WilderATR(20)
     volumes = deque(maxlen=20)
     prior_levels = deque(maxlen=2)
+    previous_entry2 = None
     retained_inputs = []
-    position = None
     benchmark_open = None
     warmup_bars = signal_bars = 0
     tail = None
@@ -536,24 +551,21 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         daily_stats, opening_stops = _daily_context(daily, signal_end, daily_rules, settings.account.tick_size)
         candidate = None
         before_cache = sessions(first - timedelta(days=14), first - timedelta(days=1))[-2:]
+        retained = {}
         for session in before_cache:
             day = session.date.isoformat()
             row = daily.get(day, {})
             level = _prior_lower(day, row, None)
             check_open = settings.trailing_stop and level["lower"] is not None
             seed_volume = session == before_cache[-1]
-            if check_open or seed_volume:
+            if check_open or seed_volume or settings.managed_entry2:
                 try:
                     prior_bars = _verified_bars(db, session, ticker)
                 except ValueError:
                     pass  # Only independently verified retained bars can seed the chart or validate an open.
                 else:
                     roles = []
-                    if seed_volume and signal_days[0] == calendar[0]:
-                        chart_context.append(_chart_session(
-                            session, daily, prior_bars, [None] * len(prior_bars),
-                            _volume_averages(prior_bars, deque(maxlen=20)),
-                        ))
+                    seed_count = 0
                     if check_open:
                         level = _prior_lower(day, row, prior_bars[0].open)
                         roles.append("prior_open_check")
@@ -561,11 +573,31 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                     if seed:
                         volumes.extend(Decimal(str(bar.volume)) for bar in seed)
                         roles.append("volume_sma_seed")
-                    _fingerprint_bars(digest, prior_bars)
-                    retained_inputs.append({"date": day, "bars": len(prior_bars), "roles": roles,
-                                            "volume_seed_bars": len(seed)})
+                        seed_count = len(seed)
+                    if seed_volume and settings.managed_entry2:
+                        prior_warmup = deque(maxlen=20)
+                        earlier = next(iter(retained.values()), None)
+                        if earlier is not None:
+                            warmup_bars_for_prior = earlier["bars"][-19:]
+                            prior_warmup.extend(Decimal(str(bar.volume)) for bar in warmup_bars_for_prior)
+                            earlier["roles"].append("entry2_prior_volume_seed")
+                            earlier["volume_seed_bars"] = len(warmup_bars_for_prior)
+                        prior_averages = _volume_averages(prior_bars, prior_warmup)
+                        prior_upper, _, _ = _levels(daily.get(day), prior_bars[0].open)
+                        previous_entry2 = qualify_entry2_prior(prior_bars, prior_averages, prior_upper, settings.entry2)
+                        roles.append("entry2_prior_qualification")
+                    elif seed_volume and signal_days[0] == calendar[0]:
+                        prior_averages = _volume_averages(prior_bars, deque(maxlen=20))
+                    if seed_volume and signal_days[0] == calendar[0]:
+                        chart_context.append(_chart_session(session, daily, prior_bars, [None] * len(prior_bars), prior_averages))
+                    retained[day] = {"bars": prior_bars, "roles": roles, "volume_seed_bars": seed_count}
             if settings.trailing_stop:
                 prior_levels.appendleft(level)
+        for day, item in retained.items():
+            if item["roles"]:
+                _fingerprint_bars(digest, item["bars"])
+                retained_inputs.append({"date": day, "bars": len(item["bars"]), "roles": item["roles"],
+                                        "volume_seed_bars": item["volume_seed_bars"]})
         candidate = next(iter(sessions(signal_end + timedelta(days=1), signal_end + timedelta(days=14))), None)
         if settings.next_session_open:
             if candidate is None:
@@ -594,6 +626,10 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             atrs = [atr.update(bar) for bar in bars]
             volume_averages = _volume_averages(bars, volumes)
             day = session.date.isoformat()
+            entry2_prior = previous_entry2
+            if settings.managed_entry2 and session != tail:
+                upper, _, _ = _levels(daily.get(day), bars[0].open)
+                previous_entry2 = qualify_entry2_prior(bars, volume_averages, upper, settings.entry2)
             priors = list(prior_levels)
             if settings.trailing_stop and session != tail:
                 prior_levels.appendleft(_prior_lower(day, daily.get(day, {}), bars[0].open))
@@ -615,29 +651,31 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                 _point(benchmark, session.close_utc, initial * bars[-1].close / benchmark_open)
                 next_open = (following.open_utc, next_bars[0].open) if following else None
                 for case in cases:
-                    mode = case["id"]
-                    equity = balances[mode]
+                    case_id = case["id"]
+                    mode = case["exit_mode"]
+                    equity = balances[case_id]
+                    position = positions[case_id]
                     if not case["equity"]:
                         _point(case["equity"], session.open_utc, equity)
                     trailing = mode == "trailing_stop"
-                    use_entry2 = trailing and settings.managed_entry2
+                    use_entry2 = 2 in case["entry_numbers"]
                     upcoming = following or candidate
                     result = replay_day(
                         session, bars, atrs, chart_session["upper"], equity, settings.entry, settings.account, mode,
                         session_lower=chart_session["lower"], next_open=next_open, position=position if trailing else None,
                         prior_lowers=tuple(item["lower"] for item in priors) if trailing else (None, None),
                         next_bar_open=upcoming.open_utc if upcoming else None,
-                        pending_entry=pending_entries[mode],
+                        pending_entry=pending_entries[case_id],
                         holding_day=i - session_index[_ny_date(position.entry_time)] + 1 if trailing and position else None,
                         exit3_enabled=settings.trailing_stop, exit3_max_holding_days=settings.exit3_max_holding_days,
                         opening_stop_candidates=opening_stops.get(day, ()) if trailing else (),
                         entry2=settings.entry2 if use_entry2 else None,
-                        volume_averages=volume_averages if use_entry2 else None,
-                        blocked_through=blocked_through[mode],
+                        entry2_prior=entry2_prior if use_entry2 else None,
+                        blocked_through=blocked_through[case_id],
+                        entry1_enabled=1 in case["entry_numbers"],
                     )
-                    pending_entries[mode] = result.pending_entry
-                    if trailing:
-                        position = result.position
+                    pending_entries[case_id] = result.pending_entry
+                    positions[case_id] = result.position
                     if session.date == signal_end:
                         if result.position is not None:
                             case["open_position"] = _position_mark(result.position, session, bars[-1].close)
@@ -646,22 +684,25 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                             case["pending_entry"] = {"trigger": order.trigger, "expiry_time": order.expiry_time,
                                                      "entry_number": order.entry_number,
                                                      "mark_time": max(bars[-1].time, order.bear_time + STEP)}
-                    reason = result.skip_reason
-                    if reason == "daily_upper_unavailable":
-                        reason = chart_session["levels_status"]
-                    if reason:
+                    for number, reason in result.skip_reasons.items():
+                        if reason == "daily_upper_unavailable":
+                            reason = chart_session["levels_status"]
                         case["skips"][reason] += 1
+                        if "skips_by_entry" in case:
+                            case["skips_by_entry"][str(number)][reason] += 1
                     for event in result.events:
                         record = {**asdict(event), "date": _ny_date(event.time)}
                         if event.adjustment is None:
                             del record["adjustment"]
                         if event.order_id is None:
                             del record["order_id"]
+                        if event.prior_signal_time is None:
+                            del record["prior_signal_time"], record["prior_upper"]
                         case["events"].append(record)
                     for trade in result.completed_trades:
                         if trade.exit_time > session.close_utc:
                             _point(case["equity"], session.close_utc, equity)
-                            blocked_through[mode] = trade.exit_time
+                            blocked_through[case_id] = trade.exit_time
                         equity += trade.pnl
                         entry_date = _ny_date(trade.entry_time)
                         exit_date = _ny_date(trade.exit_time)
@@ -672,7 +713,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                                                 "prior_daily": daily_stats.get(signal_date),
                                                 "pnl": float(trade.pnl), "equity_after": float(equity)})
                         _point(case["equity"], trade.exit_time, equity)
-                        balances[mode] = equity
+                        balances[case_id] = equity
                     if not result.completed_trades or result.completed_trades[-1].exit_time <= session.close_utc:
                         _point(case["equity"], session.close_utc, equity)
             bars = next_bars
