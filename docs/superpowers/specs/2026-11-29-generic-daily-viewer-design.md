@@ -1,6 +1,6 @@
 # Generic U.S. equity daily viewer
 
-**Status:** Draft for approval; not implemented.
+**Status:** Approved; not implemented.
 
 ## Intent and scope
 
