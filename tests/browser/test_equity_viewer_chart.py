@@ -1,6 +1,7 @@
 import json
 from datetime import date
 
+import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
 from equity_backtest.history_5m import sessions
@@ -49,6 +50,9 @@ def test_daily_viewer_legend_and_series(page, tmp_path):
         expect(page.locator("#legend-volume_ratio")).to_have_text("1.00×")
         expect(page.locator("#legend-atr_close_pct")).to_have_text("4.00%")
         expect(page.locator("#legend-body_atr20")).to_have_text("0.50×")
+        expect(page.locator("#pane-atr-close")).to_have_text("4.00%")
+        expect(page.locator("#pane-atr-sma")).to_have_text("—")
+        expect(page.locator("#pane-atr-sma-ratio")).to_have_text("—")
         plots = page.evaluate("""dailyChartsUnderTest.map(({series}) => [...series].map(s => ({
             type: s.seriesType(), scale: s.options().priceScaleId, sampleLabel: s.priceFormatter().format(4),
             values: s.data().map(point => point.value).filter(value => value != null),
@@ -72,6 +76,22 @@ def test_daily_viewer_legend_and_series(page, tmp_path):
             box = chart_node.bounding_box()
             page.mouse.move(box["x"] + position, box["y"] + 55)
             expect(page.locator("#legend-time")).to_contain_text(f"{int(chosen[-2:])}, 2025")
+            expect(page.locator("#pane-atr-close")).to_have_text("4.00%")
+            expect(page.locator("#pane-atr-sma")).to_have_text(["—", "4.00%"][index])
+            expect(page.locator("#pane-atr-sma-ratio")).to_have_text(["—", "1.00×"][index])
+
+
+@pytest.mark.parametrize(("flat", "expected"), [(False, "1.11×"), (True, "—")])
+def test_volatility_pane_shows_atr_relative_to_configured_sma(page, tmp_path, flat, expected):
+    snapshot = series(flat=flat)
+    if not flat:
+        opening_bar = next(bar for bar in snapshot["bars"] if bar["time"].startswith("2025-11"))
+        opening_bar["high"] = 122  # ATR/Close is 5%; its two-session SMA is 4.5%.
+    path = tmp_path / "aapl.json"
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    with running_daily_server(cache=path, ticker="AAPL", atr_sma_period=2) as url:
+        page.goto(f"{url}/daily")
+        expect(page.locator("#pane-atr-sma-ratio")).to_have_text(expected)
 
 
 def test_two_panes_track_range_and_singleton(page, tmp_path):
@@ -89,6 +109,8 @@ def test_two_panes_track_range_and_singleton(page, tmp_path):
         expect(page.get_by_text("EMA 12", exact=True)).to_be_visible()
         expect(page.get_by_text("SMA 8", exact=True)).to_be_visible()
         expect(page.locator("#legend-atr_close_pct")).to_have_text("—")
+        expect(page.locator("#pane-atr-close")).to_have_text("—")
+        expect(page.locator("#pane-atr-sma")).to_have_text("—")
         expect(page.locator("#coverage")).to_contain_text("2025-12: 1 / 1 sessions")
         matches = """day => dailyChartsUnderTest.every(({chart}) => {
             const range = chart.timeScale().getVisibleRange();
@@ -103,6 +125,7 @@ def test_two_panes_track_range_and_singleton(page, tmp_path):
         page.locator("#month").fill("2025-11")
         page.wait_for_function("""day => dailyChartsUnderTest.every(({chart}) =>
             chart.timeScale().getVisibleRange()?.from === day)""", arg=first_november)
+        expect(page.locator("#pane-atr-sma")).to_have_text("4.00%")
         for index in (0, 1):
             page.evaluate("i => dailyChartsUnderTest[i].chart.timeScale().setVisibleLogicalRange({from: 30+i, to: 49+i})",
                           index)

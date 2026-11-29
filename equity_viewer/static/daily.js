@@ -87,9 +87,15 @@ const legendFields = {
 };
 function showLegend(bar) {
     get("legend-time").textContent = bar ? dateFormat.format(new Date(bar.time)) : "—";
+    const display = (value, format) => value == null ? "—" : format(value);
     for (const [field, format] of Object.entries(legendFields)) {
-        get("legend-" + field).textContent = bar?.[field] == null ? "—" : format(bar[field]);
+        get("legend-" + field).textContent = display(bar?.[field], format);
     }
+    const atrPct = bar?.atr_close_pct;
+    const atrSma = bar?.atr_close_sma;
+    get("pane-atr-close").textContent = display(atrPct, percent);
+    get("pane-atr-sma").textContent = display(atrSma, percent);
+    get("pane-atr-sma-ratio").textContent = display(atrPct != null && atrSma > 0 ? atrPct / atrSma : null, ratio);
     get("legend-ema_20").style.color = emaColors[bar?.ema_direction] ?? "";
     get("legend-upper").style.color = upperColor;
     get("legend-lower").style.color = lowerColor;

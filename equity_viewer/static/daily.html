@@ -40,8 +40,9 @@
                     <div id="chart" role="img" aria-label="Daily prices and volume"></div>
                     <section class="volatility-pane" aria-label="Daily volatility">
                         <div class="pane-legend">
-                            <span class="atr-color">ATR/Close %</span>
-                            <span class="atr-sma-color" id="atr-sma-label">SMA 60</span>
+                            <span class="atr-color">ATR/Close % <span id="pane-atr-close">—</span></span>
+                            <span class="atr-sma-color"><span id="atr-sma-label">SMA 60</span> <span id="pane-atr-sma">—</span></span>
+                            <span>ATR/Close % ÷ SMA <span id="pane-atr-sma-ratio">—</span></span>
                         </div>
                         <div id="volatility-chart" role="img" aria-label="ATR as a percentage of close and its moving average"></div>
                     </section>

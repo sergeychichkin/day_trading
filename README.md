@@ -122,7 +122,7 @@ The **Month** picker fits both panes to a month. Pan or zoom either pane to move
 
 - The price chart keeps EMA(20), the two prior-10-session daily levels, and the volume and volume SMA(20) plots. It adds a close **EMA(50)**; use `--ema-period` on the server to change it.
 - The legend shows **Volume Ratio** (`volume ÷ volume SMA(20)`), **ATR/Close %** (`100 × Wilder ATR(20) ÷ close`), and **Body/ATR20** (`abs(close − open) ÷ ATR(20)`).
-- The lower pane plots **ATR/Close %** and its **SMA(60)**. Use `--atr-sma-period` on the server to change the average. Both period flags take positive integers and leave the cache untouched.
+- The lower pane plots **ATR/Close %** and its **SMA(60)**. Its legend shows both values for the selected session and their ratio as a multiple (e.g., `1.25×` means 25% above the SMA). To use a 40-session average, start the server with `--atr-sma-period 40`. Both period flags take positive integers and leave the cache untouched.
 - Averages include the displayed session. Indicators carry across months and scheduled closures, but restart after a missing scheduled session. The legend shows `—` before warmup or when a ratio's denominator is zero.
 
 ## Existing data and acquisition
