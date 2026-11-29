@@ -286,15 +286,20 @@ def _daily_context(daily, end, rules, tick_size):
         else:
             streak = 0
 
+        raw_volume = row.get("volume")
         try:
-            volume = _numeric(row.get("volume"), "daily volume")
+            _numeric(raw_volume, "daily volume")
         except ValueError:
-            volume = -1
-        if volume < 0:
+            raw_volume = None
+        if raw_volume is None or raw_volume < 0:
             volumes.clear()
+            volume_ratio = None
         else:
+            # Keep the ratio exact for Entry 2's strict comparison against 1.
+            volume = Fraction(str(raw_volume))
             volumes.append(volume)
-        average = math.fsum(volumes) / 20 if len(volumes) == 20 else None
+            total = sum(volumes) if len(volumes) == 20 else 0
+            volume_ratio = volume * 20 / total if total else None
         atr_value = atr.update_prices(high, low, close)
         bear_streak = bear_streak + 1 if close < opening else 0
         lows.append(low)
@@ -312,7 +317,7 @@ def _daily_context(daily, end, rules, tick_size):
         previous = {
             "date": day,
             "ema20_streak": streak if direction in ("up", "down", "neutral") else None,
-            "volume_sma20_ratio": volume / average if average else None,
+            "volume_sma20_ratio": volume_ratio,
             "body_atr20_ratio": abs(close - opening) / atr_value if atr_value else None,
             "atr20_close_pct": 100 * (atr_value / close) if atr_value is not None else None,
         }
@@ -712,10 +717,13 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         entry_date = _ny_date(trade.entry_time)
                         exit_date = _ny_date(trade.exit_time)
                         signal_date = _ny_date(trade.signal_time)
+                        prior_daily = daily_stats.get(signal_date)
+                        if prior_daily is not None and prior_daily["volume_sma20_ratio"] is not None:
+                            prior_daily = {**prior_daily, "volume_sma20_ratio": float(prior_daily["volume_sma20_ratio"])}
                         case["trades"].append({**asdict(trade), "date": entry_date,
                                                 "exit_date": exit_date, "signal_date": signal_date,
                                                 "holding_days": session_index[exit_date] - session_index[entry_date] + 1,
-                                                "prior_daily": daily_stats.get(signal_date),
+                                                "prior_daily": prior_daily,
                                                 "pnl": float(trade.pnl), "equity_after": float(equity)})
                         _point(case["equity"], trade.exit_time, equity)
                         balances[case_id] = equity

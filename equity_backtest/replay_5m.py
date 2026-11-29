@@ -41,7 +41,7 @@ class Entry2Prior:
 
 def qualify_entry2_prior(
     bars: Sequence[FiveMinuteBar], volume_averages: Sequence[Decimal | float | None],
-    upper: float | None, settings: Entry2Settings, *, daily_volume_ratio: float | None,
+    upper: float | None, settings: Entry2Settings, *, daily_volume_ratio: Fraction | float | None,
 ) -> Entry2Prior | None:
     if len(bars) != len(volume_averages):
         raise ValueError("Volume SMA and five-minute bars must be aligned for Entry 2.")

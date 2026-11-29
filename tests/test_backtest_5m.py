@@ -150,13 +150,13 @@ def test_entry2_rejects_invalid_settings(runner, replay_files, value):
         runner.load_settings(config)
 
 
-def seed_entry2_daily_volume(path, prior, volume=101):
+def seed_entry2_daily_volume(path, prior, volume=101, *, baseline=100):
     snapshot = json.loads(path.read_bytes())
     rows = {row["time"]: row for row in snapshot["bars"]}
     for session in sessions(prior - timedelta(days=40), prior)[-20:]:
         day = str(session.date)
         row = rows.setdefault(day, {"time": day, "open": 100, "high": 110, "low": 90, "close": 102})
-        row["volume"] = volume if session.date == prior else 100
+        row["volume"] = volume if session.date == prior else baseline
     for day, row in rows.items():
         if day > str(prior):
             row["volume"] = 10
@@ -207,6 +207,21 @@ def test_runner_entry2_prior_at_publication_boundary(runner, replay_files):
     case = entry2_case(runner.run(settings, monday.date, monday.date))
     assert case["pending_entry"] is None
     assert case["skips"]["entry2_prior_unqualified"] == 1
+
+
+@pytest.mark.parametrize(("volume", "qualifies"), [(1000000.02, False), (1000000.0200000001, True)])
+def test_runner_entry2_compares_fractional_daily_volume_exactly(runner, replay_files, volume, qualifies):
+    store, daily, config = replay_files
+    friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
+    seed_entry2_daily_volume(daily, friday.date, volume, baseline=1000000.02)
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=106,close=104,volume=100 WHERE time=?", (friday.open_utc + 3600,))
+        db.execute("UPDATE bars SET high=105,close=104 WHERE time=?", (friday.close_utc - 300,))
+        db.execute("UPDATE bars SET open=104,high=105,low=102,close=103 WHERE time=?", (monday.open_utc,))
+    config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
+    settings = replace(runner.load_settings(config), trailing_stop=True)
+    case = next(case for case in runner.run(settings, monday.date, monday.date)["scenarios"] if case["id"] == "entry2")
+    assert (case["pending_entry"] is not None) == qualifies
 
 
 def test_entry2_legacy_stop_buffer_warns_and_is_ignored(runner, replay_files):
