@@ -485,13 +485,16 @@ function drawScenario() {
     const entry2Active = active.entry_numbers?.includes(2);
     const firstWindow = entry1Active ? ` · Entry 1 bull window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
     const secondWindow = entry2Active ? ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
-        + ` · Volume Ratio > ${entry2.min_volume_ratio}×` : "";
+        + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×` : "";
     get("parameters").textContent = `${c.start} through ${c.end}` + firstWindow
         + secondWindow + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
     get("execution").textContent = (entry1Active ? entry1Execution : "") + (entry2Active
-        ? "Entry 2 requires a high-volume bull candle in the prior-session window and a prior close above that session's Daily Upper. "
+        ? "Entry 2 requires prior-session daily volume strictly above its 20-session SMA, including that session. "
+            + `It also requires a bullish five-minute candle in the prior-session window with volume above ${entry2.min_volume_ratio} × its 20-bar SMA, including that candle. `
+            + "The prior session's final regular five-minute close must be above its Daily Upper. "
             + "Today's first five-minute candle must have a low above that Upper. The first eligible bear, including the opening candle, can submit once. "
-            + `The buy stop uses today's high so far plus ${entry2.entry_atr_buffer} × ATR(20). `
+            + `The buy stop is the higher of today's regular-session high through that bear plus ${entry2.entry_atr_buffer} × its five-minute ATR(20) `
+            + "and the previous regular session's close, rounded up to the tick. "
             + "The initial stop uses the previous session's Daily Upper. " : "")
         + (entry1Active && entry2Active ? "Entry 1 wins if both entries qualify on the same bear candle. " : "")
         + orderExecution + (compareEntries || active.id === "trailing_stop" ? exit3Summary + dailyExitSummary : "");
