@@ -14,6 +14,14 @@ end_time = "14:30"
 min_volume_ratio = 5.0
 entry_atr_buffer = 0.4
 
+[entry3]
+enabled = true
+start_time = "14:30"
+ema_period = 20
+atr_sma_period = 60
+entry_atr_buffer = 0.25
+next_day_entry = false
+
 [account]
 starting_balance = 100000
 risk_pct = 1

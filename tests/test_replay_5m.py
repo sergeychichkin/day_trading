@@ -386,20 +386,21 @@ def test_entry2_overnight_fill_preserves_entry_identity_and_exit_source(replay):
 
 
 def entry3_day(replay, overrides, *, day=date(2025, 11, 26), prior_upper=100.009,
-               upper=None, lower=101, atr=2, **state):
+               prior_high=103, upper=None, lower=101, atr=2, next_day_entry=True, start_time=time(9, 30), **state):
     session, bars = tape(overrides, day)
-    prior = replay.Entry3Prior(session.open_utc - 63000, prior_upper, 0.8) if prior_upper is not None else None
+    prior = replay.Entry3Prior(session.open_utc - 63000, prior_upper, 0.8, prior_high) if prior_upper is not None else None
     return replay.replay_day(
         session, bars, [atr] * len(bars), upper, 100000,
         replay.EntrySettings(), replay.AccountSettings(), "trailing_stop", session_lower=lower,
-        entry3=replay.Entry3Settings(enabled=True), entry3_prior=prior,
+        entry3=replay.Entry3Settings(enabled=True, next_day_entry=next_day_entry, start_time=start_time), entry3_prior=prior,
         entry1_enabled=upper is not None, **state,
     )
 
 
-def test_entry3_opening_bear_below_prior_upper(replay):
+@pytest.mark.parametrize("next_day_entry", [False, True])
+def test_entry3_opening_bear_below_prior_upper(replay, next_day_entry):
     session, _ = tape()
-    result = entry3_day(replay, {0: (103, 104, 99, 102), 1: (104, 105, 103, 104)})
+    result = entry3_day(replay, {0: (103, 104, 99, 102), 1: (104, 105, 103, 104)}, next_day_entry=next_day_entry)
     order, = [event for event in result.events if event.action == "submitted"]
     fill, = [event for event in result.events if event.action == "filled"]
     size, _ = replay._size(104.50, 100.00, 100000, replay.AccountSettings())
@@ -409,10 +410,67 @@ def test_entry3_opening_bear_below_prior_upper(replay):
     assert (signal.prior_upper, signal.prior_atr_close_ratio) == (100.009, 0.8)
 
 
+def test_entry3_start_time_uses_inclusive_candle_start_and_keeps_opening_high(replay):
+    session, _ = tape()
+    result = entry3_day(replay, {
+        0: (114, 115, 109, 110), 6: (104, 106, 101, 103), 7: (105, 107, 102, 103),
+    }, start_time=time(10, 5))
+    order, = [event for event in result.events if event.action == "submitted"]
+    assert order.time == session.open_utc + 8 * 300
+    assert order.trigger == 115.50
+
+
+def test_entry3_start_time_after_early_close_submits_no_order(replay):
+    result = entry3_day(replay, {0: (104, 105, 101, 103)}, day=date(2025, 11, 28), start_time=time(13))
+    assert result.events == []
+    assert result.skip_reasons == {3: "no_bear"}
+
+
+@pytest.mark.parametrize("bear_index", [0, 41])
+def test_entry3_same_session_expiry_on_early_close(replay, bear_index):
+    day = date(2025, 11, 28)
+    session, bars = tape(day=day)
+    quiet = dict.fromkeys(range(len(bars)), (103, 104, 101, 103))
+    quiet[bear_index] = (104, 105, 101, 103)
+    result = entry3_day(replay, quiet, day=day, next_day_entry=False)
+    assert result.pending_entry is None
+    assert result.position is None
+    actions = [event.action for event in result.events]
+    assert actions == (["signal", "submitted", "activated", "expired"] if bear_index == 0
+                       else ["signal", "submitted", "expired"])
+    assert result.events[-1].time == session.close_utc
+    assert result.events[-1].order_id == result.events[1].order_id
+
+
+def test_entry3_buffers_prior_high_when_above_high_through_bear(replay):
+    session, _ = tape()
+    result = entry3_day(replay, {
+        0: (103, 104, 99, 102), 1: (104, 106, 103, 104), 2: (106, 110, 104, 107),
+    }, prior_high=105.511)
+    submitted, = [event for event in result.events if event.action == "submitted"]
+    filled, = [event for event in result.events if event.action == "filled"]
+    shares, _ = replay._size(106.02, 100.00, 100000, replay.AccountSettings())
+    assert (submitted.trigger, submitted.stop, submitted.shares) == (106.02, 100, shares)
+    assert (filled.trigger, filled.time) == (106.02, session.open_utc + 600)
+
+
+def test_entry3_uses_unbuffered_prior_upper_when_above_both_buffered_highs(replay):
+    session, _ = tape()
+    result = entry3_day(replay, {
+        0: (103, 104, 99, 102), 1: (104, 106, 103, 104), 2: (106, 110, 104, 107),
+    }, prior_high=105, prior_upper=106.011)
+    submitted, = [event for event in result.events if event.action == "submitted"]
+    filled, = [event for event in result.events if event.action == "filled"]
+    shares, _ = replay._size(106.02, 101.00, 100000, replay.AccountSettings())
+    assert (submitted.trigger, submitted.stop, submitted.shares) == (106.02, 101.00, shares)
+    assert (filled.trigger, filled.time) == (106.02, session.open_utc + 600)
+
+
 def test_entry3_invalid_stop_consumes_attempt(replay):
     result = entry3_day(replay, {0: (104.50, 104.50, 99, 102), 1: (105, 108, 103, 104)},
-                        prior_upper=104.50, lower=104.50, atr=0)
+                        prior_upper=106, lower=106)
     assert [event.action for event in result.events] == ["signal", "rejected"]
+    assert (result.events[-1].trigger, result.events[-1].stop) == (106, 106)
     assert result.skip_reasons == {3: "invalid_stop"}
 
 

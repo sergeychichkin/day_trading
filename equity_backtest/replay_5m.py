@@ -66,6 +66,8 @@ class Entry3Settings:
     ema_period: int = 20
     atr_sma_period: int = 60
     entry_atr_buffer: float = 0.25
+    next_day_entry: bool = True
+    start_time: time = time(9, 30)
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,7 @@ class Entry3Prior:
     signal_time: int
     upper: float
     atr_close_ratio: float
+    high: float
 
 
 @dataclass(frozen=True)
@@ -262,7 +265,7 @@ def _fill_entry(order, bars, offset, account, events):
 
 def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, equity,
                    account, session, next_bar_open, events, *, trigger_floor: float | None = None,
-                   stop_source: str | None = None):
+                   stop_source: str | None = None, next_day_entry: bool = True):
     submitted = bar.time + STEP
 
     def reject(reason, detail, trigger=None, stop=None, shares=None):
@@ -286,12 +289,16 @@ def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, eq
     if not shares:
         return reject("cash_unavailable", "Position rounds to zero shares", trigger, stop, shares)
 
-    upcoming = next_bar_open
-    if upcoming is None:
-        day = session.date
-        upcoming = sessions(day + timedelta(days=1), day + timedelta(days=14))[0].open_utc
-    activate = submitted if submitted < session.close_utc else upcoming
-    order = PendingEntry(signal, bar.time, trigger, stop, shares, budget, activate, upcoming + STEP, number)
+    activate, expires = submitted, session.close_utc
+    if next_day_entry:
+        upcoming = next_bar_open
+        if upcoming is None:
+            day = session.date
+            upcoming = sessions(day + timedelta(days=1), day + timedelta(days=14))[0].open_utc
+        if submitted >= session.close_utc:
+            activate = upcoming
+        expires = upcoming + STEP
+    order = PendingEntry(signal, bar.time, trigger, stop, shares, budget, activate, expires, number)
     detail = "Buy stop and fixed protective stop" if stop_source is None else f"Buy stop with initial stop from {stop_source}"
     events.append(order.event(submitted, "submitted", detail))
     return order, None
@@ -331,7 +338,8 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
     if exit_mode != "trailing_stop" or entry3 is None or not entry3.enabled:
         entry3 = None
     entry3_ready = (entry3 is not None and entry3_prior is not None
-                    and math.isfinite(entry3_prior.upper) and entry3_prior.upper > 0)
+                    and math.isfinite(entry3_prior.upper) and entry3_prior.upper > 0
+                    and math.isfinite(entry3_prior.high) and entry3_prior.high > 0)
     if entry3 is not None and not entry3_ready:
         entry3_reason = "entry3_prior_unqualified"
     if exit_mode == "next_session_open" and next_open is None and pending_entry is None:
@@ -452,7 +460,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             order, entry2_reason = _prepare_entry(2, bars[0].time, bar, atr, session_high, entry2_prior.upper,
                                                   entry2, equity, account, session, next_bar_open, events,
                                                   trigger_floor=entry2_prior.close)
-        if order is None and entry3_ready:
+        if order is None and entry3_ready and local >= entry3.start_time:
             entry3_ready = False
             events.append(OrderEvent(
                 bar.time + STEP, "signal", "Prior daily ATR/Close and EMA qualified",
@@ -469,9 +477,11 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                     stop_source = "Previous session Daily Upper"
                 elif entry3_prior.upper == stop_level:
                     stop_source = "Daily Lower and previous session Daily Upper (equal)"
-            order, entry3_reason = _prepare_entry(3, entry3_prior.signal_time, bar, atr, session_high,
+            reference_high = max(session_high, entry3_prior.high)
+            order, entry3_reason = _prepare_entry(3, entry3_prior.signal_time, bar, atr, reference_high,
                                                   stop_level, entry3, equity, account, session,
-                                                  next_bar_open, events, stop_source=stop_source)
+                                                  next_bar_open, events, trigger_floor=entry3_prior.upper,
+                                                  stop_source=stop_source, next_day_entry=entry3.next_day_entry)
         if order is None:
             if entry1_done and not entry2_ready and not entry3_ready:
                 return result()
@@ -479,11 +489,14 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
 
         signal1 = None
         confirmed = False
-        if order.activation_time >= session.close_utc:
-            return result(pending=order)
-        events.append(order.event(order.activation_time, "activated", "Eligible from this bar's open"))
-        position, fill_index = _fill_entry(order, bars, index + 1, account, events)
+        position, fill_index = None, None
+        if order.activation_time < session.close_utc:
+            events.append(order.event(order.activation_time, "activated", "Eligible from this bar's open"))
+            position, fill_index = _fill_entry(order, bars, index + 1, account, events)
         if fill_index is None:
+            if order.expiry_time <= session.close_utc:
+                events.append(order.event(order.expiry_time, "expired", "Buy stop expired without a fill"))
+                return result()
             return result(pending=order)
         if position is None:
             if order.entry_number == 1:

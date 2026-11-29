@@ -32,6 +32,7 @@ TICKER = re.compile(r"[A-Z0-9]+(?:[.-][A-Z0-9]+)*")
 BAR_FINGERPRINT = struct.Struct("!q6d?")
 LEGACY_SPY_DAILY_SHA256 = "b955d740c3111250be921f84ecbffd72c37fe2fda8c8c255496a9a27918e9577"
 LEGACY_EXIT_LABELS = {"same_day_close": "Same-day close", "next_session_open": "Next-session open"}
+TRADE_CHART_SESSIONS_BEFORE = 2
 TRADE_CHART_SESSIONS_AFTER = 20
 
 
@@ -153,8 +154,10 @@ def _days(value, key):
 
 def _settings_entry3(data):
     values = _table(data, "entry3", [field.name for field in fields(Entry3Settings)])
-    if "enabled" in values and type(values["enabled"]) is not bool:
-        raise ValueError("entry3.enabled must be a boolean.")
+    _parse_entry_times(values, ("start_time",))
+    for key in ("enabled", "next_day_entry"):
+        if key in values and type(values[key]) is not bool:
+            raise ValueError(f"entry3.{key} must be a boolean.")
     for key in ("ema_period", "atr_sma_period"):
         if key in values:
             values[key] = _days(values[key], f"entry3.{key}")
@@ -163,7 +166,9 @@ def _settings_entry3(data):
         if buffer < 0:
             raise ValueError("entry3.entry_atr_buffer cannot be negative.")
         values["entry_atr_buffer"] = buffer
-    return Entry3Settings(**values)
+    entry = Entry3Settings(**values)
+    _validate_entry_window(entry.start_time, time(15, 55))
+    return entry
 
 
 def _daily_stop_settings(data, name):
@@ -515,6 +520,7 @@ def _wire(settings):
         data["entry"][key] = data["entry"][key].isoformat(timespec="minutes")
     for key in ("start_time", "end_time"):
         data["entry2"][key] = data["entry2"][key].isoformat(timespec="minutes")
+    data["entry3"]["start_time"] = data["entry3"]["start_time"].isoformat(timespec="minutes")
     data["entry"]["expiry_next_session_et"] = "09:35"
     return data
 
@@ -620,6 +626,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
 
         candidate = None
         before_cache = sessions(first - timedelta(days=14), first - timedelta(days=1))[-2:]
+        before_replay = before_cache + [session for session in days if session.date < start]
+        chart_prior_dates = {session.date for session in before_replay[-TRADE_CHART_SESSIONS_BEFORE:]}
         retained = {}
         for session in before_cache:
             day = session.date.isoformat()
@@ -627,11 +635,13 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             level = _prior_lower(day, row, None)
             check_open = settings.trailing_stop and level["lower"] is not None
             seed_volume = session == before_cache[-1]
-            if check_open or seed_volume or settings.managed_entry2:
+            chart_prior = session.date in chart_prior_dates
+            if check_open or seed_volume or settings.managed_entry2 or chart_prior:
                 try:
                     prior_bars = _verified_bars(db, session, ticker)
                 except ValueError:
-                    pass  # Only independently verified retained bars can seed the chart or validate an open.
+                    if chart_prior:
+                        chart_context.clear()  # Keep chart context contiguous through the replay start.
                 else:
                     roles = []
                     seed_count = 0
@@ -658,9 +668,9 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         prior_averages = _volume_averages(prior_bars, prior_warmup)
                         previous_entry2 = entry2_qualification(day, calendar[0], prior_bars, prior_averages)
                         roles.append("entry2_prior_qualification")
-                    elif seed_volume and signal_days[0] == calendar[0]:
+                    elif chart_prior:
                         prior_averages = _volume_averages(prior_bars, deque(maxlen=20))
-                    if seed_volume and signal_days[0] == calendar[0]:
+                    if chart_prior:
                         chart_context.append(_chart_session(session, daily, prior_bars, [None] * len(prior_bars), prior_averages))
                     retained[day] = {"bars": prior_bars, "roles": roles, "volume_seed_bars": seed_count}
             if settings.trailing_stop:
@@ -708,7 +718,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                     prior_upper, _, _ = _levels(prior_row, opening)
                     if prior_upper is not None:
                         entry3_prior = Entry3Prior(stats["entry3_signal_time"], prior_upper,
-                                                   stats["entry3_atr_close_ratio"])
+                                                   stats["entry3_atr_close_ratio"], float(prior_row["high"]))
                 prior_intraday_open = bars[0].open
             if settings.managed_entry2 and following is not None and following != tail:
                 previous_entry2 = entry2_qualification(day, following, bars, volume_averages)
@@ -717,7 +727,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                 prior_levels.appendleft(_prior_lower(day, daily.get(day, {}), bars[0].open))
             if session.date < start:
                 warmup_bars += len(bars)
-                if following == signal_days[0]:
+                if session.date in chart_prior_dates:
                     chart_context.append(_chart_session(session, daily, bars, atrs, volume_averages))
                 bars = next_bars
                 continue
@@ -823,7 +833,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
     fingerprinted_bars = sum(item["bars"] for item in retained_inputs) + warmup_bars + signal_bars + exit_only_bars
     return {
         "ticker": settings.ticker, "settings": _wire(settings), "scenarios": cases, "months": months, "benchmark": benchmark,
-        "chart_context": chart_context, "trade_chart_sessions_after": TRADE_CHART_SESSIONS_AFTER,
+        "chart_context": chart_context, "trade_chart_sessions_before": TRADE_CHART_SESSIONS_BEFORE,
+        "trade_chart_sessions_after": TRADE_CHART_SESSIONS_AFTER,
         "fingerprints": {"intraday_sha256": digest.hexdigest(), "daily_sha256": daily_digest},
         "coverage": {"start": signal_days[0].date.isoformat(), "end": signal_days[-1].date.isoformat(),
                      "cache_start": published_start, "cache_end": published_end, "signal_sessions": len(signal_days),

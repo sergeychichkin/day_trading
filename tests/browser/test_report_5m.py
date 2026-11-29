@@ -73,7 +73,8 @@ def capture_price(page):
     """)
 
 
-def test_report_draws_buy_stop_through_overnight_fill_or_expiration(page, replay_files, tmp_path):
+@pytest.mark.parametrize("expires_at_close", [False, True])
+def test_report_draws_buy_stop_through_fill_or_expiration(page, replay_files, tmp_path, expires_at_close):
     from equity_backtest.backtest_5m import load_settings, run
     from equity_backtest.report_5m import write_report
     from equity_backtest.history_5m import sessions
@@ -89,7 +90,8 @@ def test_report_draws_buy_stop_through_overnight_fill_or_expiration(page, replay
     submitted = next(event for event in filled["events"] if event["action"] == "submitted")
     unfilled["events"] = [event for event in filled["events"] if event.get("order_id") == submitted["order_id"]
                           or (event["action"] == "signal" and event["date"] == str(friday))]
-    unfilled["events"][-1] = {**unfilled["events"][-1], "action": "expired", "time": after.open_utc + 300}
+    expiry = before.close_utc if expires_at_close else after.open_utc + 300
+    unfilled["events"][-1] = {**unfilled["events"][-1], "action": "expired", "time": expiry}
     unfilled["trades"] = []
     output = tmp_path / "order-lifetime.html"
     write_report(output, data)
@@ -109,7 +111,7 @@ def test_report_draws_buy_stop_through_overnight_fill_or_expiration(page, replay
     expect(page.locator("#trades tbody tr").first.locator("td").nth(2)).to_contain_text("Nov 28, 2025")
     page.locator("#scenario").select_option("next_session_open")
     points, = order_points()
-    assert points[-1]["time"] == after.open_utc + 300
+    assert points[-1]["time"] == expiry
     assert all(point["value"] == submitted["trigger"] for point in points)
     assert before.open_utc + 600 in page.evaluate("spyMarkers.filter(m => m.text === 'Signal').map(m => m.time)")
 
@@ -339,7 +341,8 @@ def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_
 
 
 @pytest.mark.parametrize("entry2_enabled", [False, True])
-def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_path, entry2_enabled):
+@pytest.mark.parametrize("next_day_entry", [False, True])
+def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_path, entry2_enabled, next_day_entry):
     from dataclasses import replace
 
     from equity_backtest.backtest_5m import load_settings, run
@@ -349,16 +352,21 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
     store, daily, config = replay_files
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
     rows, _ = entry3_daily_rows(friday.date)
+    rows[str(friday.date)]["upper"] = 111.001
     rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102, "lower": 100}
     snapshot = json.loads(daily.read_bytes())
     daily.write_text(json.dumps({**snapshot, "bars": list(rows.values())}), encoding="utf-8")
     with store._connection(write=True) as db:
         db.execute("UPDATE bars SET close=103 WHERE time=?", (monday.open_utc,))
+        db.execute("UPDATE bars SET high=112 WHERE time=?", (monday.open_utc + 1200,))
     config.write_text(config.read_text() + f"[entry2]\nenabled={str(entry2_enabled).lower()}\n"
-                      "[entry3]\nenabled=true\nema_period=2\natr_sma_period=2\n", encoding="utf-8")
+                      '[entry3]\nenabled=true\nstart_time="09:35"\nema_period=2\natr_sma_period=2\n'
+                      f"next_day_entry={str(next_day_entry).lower()}\n", encoding="utf-8")
     data = run(replace(load_settings(config), exit4=True, exit5=True, trailing_stop=True), monday.date, monday.date)
     entry3 = next(case for case in data["scenarios"] if case["id"] == "entry3")
-    assert [(trade["entry_number"], trade["initial_stop"]) for trade in entry3["trades"]] == [(3, 100)]
+    assert [(trade["entry_number"], trade["entry_trigger"], trade["initial_stop"]) for trade in entry3["trades"]] == [
+        (3, 111.01, 100),
+    ]
     output = tmp_path / "entry3.html"
     write_report(output, data)
     page.context.set_offline(True)
@@ -373,12 +381,16 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
     expect(page.locator("#trades tbody td:first-child")).to_have_text("3")
     expect(page.locator("#ending-equity")).to_have_text(f"${entry3['stats']['ending_equity']:,.2f}")
     expect(page.locator("#execution")).to_contain_text("Exits 4 and 5")
+    expect(page.locator("#execution")).to_contain_text("bearish candle starting at or after 09:35 ET")
+    expect(page.locator("#execution")).to_contain_text(
+        "expire at 09:35 ET the next NYSE session" if next_day_entry else "expire at the regular-session close")
+    expect(page.locator("#execution")).to_contain_text("the prior session's daily high plus the same buffer, and the prior session's Daily Upper")
     expect(page.locator("#execution")).to_contain_text("lower of the order session's Daily Lower and the prior Daily Upper")
     expect(page.locator("#execution")).not_to_contain_text("Exit 3")
     expect(page.locator("#execution")).not_to_contain_text("opening candle must have a low")
     audit = page.locator("#orders tbody tr").filter(has_text="Prior daily close")
     expect(audit).to_contain_text("ATR/Close ÷ SMA 0.99×")
-    expect(audit).to_contain_text("Prior Daily Upper 101")
+    expect(audit).to_contain_text("Prior Daily Upper 111.001")
     submitted = page.locator("#orders tbody tr").filter(has_text="initial stop from Daily Lower")
     expect(submitted).to_have_count(1)
 
@@ -410,14 +422,21 @@ def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files,
     page.goto(output.as_uri())
     page.locator("#scenario").select_option("next_session_open")
     assert page.locator("#trades tbody td").all_text_contents()[13:17] == ["+1", "1.25", "0.50", "1.75%"]
-    prior, _ = sessions(date(2025, 11, 26), friday)
-    for control, left, right in [("Show entry", prior, following[-2]), ("Show exit", sessions(friday, friday)[0], following[-1])]:
+    two_before_entry, two_before_exit, _ = sessions(date(2025, 11, 25), friday)
+    for control, left, right in [("Show entry", two_before_entry, following[-2]), ("Show exit", two_before_exit, following[-1])]:
         page.get_by_role("button", name=control).click()
         page.wait_for_function("""([from, to]) => {
             const range = spyPriceChart.timeScale().getVisibleRange();
             return range?.from === from && range?.to === to;
         }""", arg=[left.open_utc, right.close_utc - 300])
         expect(page.locator("#selected-trade")).not_to_contain_text("Cache coverage")
+
+    data["chart_context"] = [session for session in data["chart_context"] if session["date"] != "2025-11-25"]
+    write_report(output, data, replace_existing=True)
+    page.reload()
+    page.locator("#scenario").select_option("next_session_open")
+    page.get_by_role("button", name="Show entry").click()
+    expect(page.locator("#selected-trade")).to_contain_text("1 of 2 prior, 20 of 20 following sessions")
 
 
 def test_report_handles_no_trades(page, replay_files, tmp_path):

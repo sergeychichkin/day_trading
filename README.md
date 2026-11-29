@@ -56,20 +56,22 @@ Set `entry1_start_time`, `entry1_end_time` and `entry_atr_buffer` under `[entry1
 
 ### Entry 3
 
-Add this section to the symbol config. In its existing `[exits]` section, set `exit4 = true` and `exit5 = true` to enable both daily stop reviews. Entry 3 is disabled by default.
+Set `enabled = true` in the SPY config's `[entry3]` section, or add the section below to another symbol config. Set `exit4 = true` and `exit5 = true` under `[exits]` to enable both daily stop reviews. The SPY config already enables both reviews.
 
 ```toml
 [entry3]
 enabled = true
+start_time = "09:30"
 ema_period = 20
 atr_sma_period = 60
 entry_atr_buffer = 0.25
+next_day_entry = true
 ```
 
 1. Use the immediately preceding NYSE session. Its daily `100 × Wilder ATR(20) ÷ close` must be strictly below its SMA, which includes that session. The configurable close EMA must turn from red to green on that same session. Red is falling and green is rising. A flat EMA keeps its last color. Missing daily data resets indicator warmup, and the SMA must be positive.
-2. Wait for the first eligible regular five-minute candle with `close < open`. The opening candle can qualify at any opening price or low. At that candle's close, set a fixed buy stop at today's regular-session high so far plus `entry_atr_buffer ×` the candle's five-minute Wilder ATR(20), rounded up to the tick. Allow one attempt per session.
+2. Wait for the first eligible regular five-minute candle with `close < open` that starts at or after `start_time` (default `09:30` New York time). Use a five-minute candle start from `09:30` through `15:55`. At the bear's close, calculate the buffer as `entry_atr_buffer ×` its five-minute Wilder ATR(20). Take the highest of today's regular-session high from the open through that bear plus the buffer, the preceding NYSE session's high from the daily cache plus the same buffer, and the preceding session's plotted Daily Upper as-is. Round the chosen price up to the tick and fix it as the buy stop. Allow one attempt per session.
 3. Use the lower of the order session's plotted Daily Lower and the preceding session's plotted Daily Upper. Round the selected level down to the tick and require a positive stop strictly below the entry trigger. Both levels must be valid. When verified five-minute opens are available, they must agree with the respective daily opens within 5%. An unavailable order-session Lower rejects the attempt. The audit identifies the qualifying daily close, volatility ratio, prior Daily Upper, and the level that set the stop.
-4. Use Entry 1's position sizing with the selected stop. Fix the stop and share count at submission, including for an overnight fill. The order activates on the next regular-session bar and expires at 9:35 a.m. ET the next NYSE session. After a fill, the initial stop and enabled Exits 4 and 5 protect the position.
+4. Use Entry 1's position sizing with the selected stop. Fix the stop and share count at submission. The order activates on the next eligible regular-session bar. With `next_day_entry = true` (the default), an unfilled order expires at 9:35 a.m. ET the next NYSE session. Set `next_day_entry = false` to expire it at today's regular-session close, including on early-close days. After a fill, the initial stop and enabled Exits 4 and 5 protect the position.
 
 All entries require a flat account with no working entry order to submit. When multiple entries qualify on the same bear candle, the first valid submission in entry-number order wins. A waiting entry can use a later eligible bear after an earlier order or position resolves. The candle that closes a position or rejects a working order is ineligible. The optional same-day-close and next-session-open comparisons use Entry 1 only.
 
@@ -109,7 +111,9 @@ checks, their bar counts and roles, and the total number of fingerprinted
 bars. The High and Low ATR guides start off. Edit each multiplier in the chart
 toolbar. The legend shows the buffer amount and guide price for each enabled
 overlay at the selected candle. Set the report defaults under `[chart]`.
-Trade and order-event buttons bring the selected session into view. The chart
+Trade entry and exit links show two prior and up to 20 following trading sessions
+around the selected fill. The report shows when cache coverage is shorter.
+Order-event buttons bring the selected session into view. The chart
 marks protective stops and their adjustments, same-day closes, next opens,
 and ambiguous stop bars. MFE and MAE use the simulated entry fill minus the
 original stop as 1 R. For partial bars they use only prices the replay can

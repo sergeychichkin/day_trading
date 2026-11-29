@@ -161,7 +161,10 @@ def test_entry3_config_and_scenarios(runner, replay_files, entry3_table, entry2_
     settings = replace(runner.load_settings(config), exit4=True, exit5=True)
     assert (settings.entry3.enabled, settings.entry3.ema_period, settings.entry3.atr_sma_period,
             settings.entry3.entry_atr_buffer) == (3 in numbers, 20, 60, 0.25)
+    assert settings.entry3.next_day_entry is True
+    assert settings.entry3.start_time == time(9, 30)
     result = runner.run(settings)
+    assert result["settings"]["entry3"]["start_time"] == "09:30"
     managed = [case for case in result["scenarios"] if case["exit_mode"] == "trailing_stop"]
     assert [case["id"] for case in managed] == ([f"entry{number}" for number in numbers] if len(numbers) > 1 else []) + ["trailing_stop"]
     assert managed[-1]["entry_numbers"] == numbers
@@ -170,11 +173,20 @@ def test_entry3_config_and_scenarios(runner, replay_files, entry3_table, entry2_
 
 
 @pytest.mark.parametrize("value", ["enabled=1", "ema_period=0", "ema_period=2.5", "atr_sma_period=-1",
-                                   "atr_sma_period=true", "entry_atr_buffer=-0.01", "entry_atr_buffer=inf"])
+                                   "atr_sma_period=true", "entry_atr_buffer=-0.01", "entry_atr_buffer=inf",
+                                   "next_day_entry=1"])
 def test_entry3_rejects_invalid_settings(runner, replay_files, value):
     _, _, config = replay_files
     config.write_text(config.read_text() + f"[entry3]\n{value}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="entry3"):
+        runner.load_settings(config)
+
+
+@pytest.mark.parametrize("value", ['"09:25"', '"10:03"', '"10:00:01"', '"10:00-05:00"', '"16:00"'])
+def test_entry3_start_time_must_be_a_regular_five_minute_candle_start(runner, replay_files, value):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + f"[entry3]\nstart_time={value}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="five-minute New York candle times|regular candle starts"):
         runner.load_settings(config)
 
 
@@ -236,6 +248,7 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     write_daily()
     with store._connection(write=True) as db:
         db.execute("UPDATE bars SET close=103 WHERE time=?", (monday.open_utc,))
+        db.execute("UPDATE bars SET high=112 WHERE time=?", (monday.open_utc + 1200,))
     config.write_text(config.read_text() + "[entry3]\nenabled=true\nema_period=2\natr_sma_period=2\n", encoding="utf-8")
     settings = replace(runner.load_settings(config), exit4=True, exit5=True)
 
@@ -245,6 +258,7 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     complete = runner.run(settings, monday.date, monday.date)
     trade, = entry3_case(complete)["trades"]
     assert (trade["entry_number"], trade["initial_stop"], trade["prior_daily"]["date"]) == (3, 101, str(friday.date))
+    assert trade["entry_trigger"] > rows[str(friday.date)]["high"] == 110
     assert entry3_case(complete)["events"][0]["time"] == monday.open_utc + 300
 
     today.update(open=112, high=115)
@@ -264,6 +278,9 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     assert "entry3_prior_open_check" in retained["roles"]
     assert retained["date"] == str(friday.date)
     assert boundary["coverage"]["fingerprinted_bars"] == 42 + 78
+    assert [session["date"] for session in boundary["chart_context"] if session["date"] < str(monday.date)] == [
+        "2025-11-26", str(friday.date),
+    ]
 
     rows[str(friday.date)].update(open=95, upper=101)
     write_daily()
