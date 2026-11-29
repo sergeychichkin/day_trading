@@ -64,8 +64,10 @@ class SessionEvidence:
 
 
 def add_response(evidence, reference, response, anomalies):
-    eligible = sessions(date.fromisoformat(response["start"]), date.fromisoformat(response["end"]))
-    by_date = {session.date: [] for session in eligible if session.date in evidence}
+    start = date.fromisoformat(response["start"])
+    end = date.fromisoformat(response["end"])
+    # The evidence keys already come from the exchange calendar.
+    by_date = {day: [] for day in evidence if start <= day <= end}
     for index, raw in enumerate(response["rows"]):
         try:
             stamp, _, o, h, l, c, v, wap = raw

@@ -17,6 +17,8 @@ Use `--stage daily`, `--stage intraday` or `--stage audit` to run one part. Audi
 
 An audit run before acquisition completes writes a dated progress directory. The final audit publishes verified bundles and seals the source archive for the run. If access rights change during an unpublished run, use `--retry-entitlements` with `--resume` to retry windows previously denied by TWS.
 
+If a separate SPY daily refresh changed `data/spy_daily.json` during collection, review its SHA-256 and pass that exact value with `--reviewed-spy-daily-sha256` on a resumed `--stage audit` run. ETF replay uses the archived Yahoo snapshots. The manifest records the original cache hashes and checks the observed hashes at both ends of the offline audit.
+
 ## Read the results
 
 | File | Contents |

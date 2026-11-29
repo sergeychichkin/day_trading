@@ -27,6 +27,7 @@ FLOOR = date(2007, 1, 1)
 INCEPTION = {"PFF": (date(2007, 3, 26), "https://www.ishares.com/us/products/239826/ishares-u-s-preferred-stock-etf"),
              "EMB": (date(2007, 12, 17), "https://www.ishares.com/us/products/239572/ishares-msci-emerging-markets-etf")}
 PROTECTED = tuple(map(Path, ("data/qqq.sqlite3", "data/qqq.sqlite3-wal", "data/spy_5m.sqlite3", "data/spy_daily.json")))
+SPY_DAILY = str(Path("data/spy_daily.json"))
 RECOVER_CONNECTION = {"disconnected", "pacing"}
 
 
@@ -205,11 +206,18 @@ def collect_intraday(archive, window, port, client_id, workers, inception_dates,
             future.result()
 
 
-def audit(archive, root, window, manifest, inception_dates, publish):
+def protected_hashes():
+    return {str(path): sha256_file(path) if path.exists() else None for path in PROTECTED}
+
+
+def audit(archive, root, window, manifest, inception_dates, publish, reviewed_spy_daily_sha256=None):
     report = []
     replay = root / "replay"
-    protected_after = {str(p): sha256_file(p) if p.exists() else None for p in PROTECTED}
-    if manifest["protected"] != protected_after:
+    protected_before = protected_hashes()
+    expected = dict(manifest["protected"])
+    if reviewed_spy_daily_sha256 is not None:
+        expected[SPY_DAILY] = reviewed_spy_daily_sha256
+    if expected != protected_before:
         raise ValueError("A pre-existing cache changed since run creation. Review the hashes before using the audit.")
     if publish:
         replay.mkdir(exist_ok=True)
@@ -242,8 +250,12 @@ def audit(archive, root, window, manifest, inception_dates, publish):
     hashes = {str((audit_path / p.name).relative_to(root)): sha256_file(p) for p in staged_audit.glob("*.csv")}
     paths = list((root / "daily").glob("*")) + [archive.path, root / "run.json"]
     hashes.update({str(p.relative_to(root)): sha256_file(p) for p in paths})
+    protected_after = protected_hashes()
+    if protected_before != protected_after:
+        raise ValueError("A pre-existing cache changed during the offline audit. Retry after reviewing the hashes.")
     record = {"run": manifest, "symbols": report, "hashes": hashes, "audit_directory": audit_path.name,
-              "publication_complete": publish}
+              "publication_complete": publish, "protected_at_audit_start": protected_before,
+              "protected_at_audit_end": protected_after}
     atomic_json(staged_audit / "manifest.json", record)
     staged_audit.rename(audit_path)
     if publish:
@@ -262,7 +274,10 @@ def main(argv=None):
     parser.add_argument("--volume-unit", choices=("shares", "lots"), required=True)
     parser.add_argument("--through", type=date.fromisoformat)
     parser.add_argument("--stage", choices=("all", "daily", "intraday", "audit"), default="all")
+    parser.add_argument("--reviewed-spy-daily-sha256", help="Accept this exact updated SPY daily hash for an offline audit.")
     args = parser.parse_args(argv)
+    if args.reviewed_spy_daily_sha256 is not None and (args.stage != "audit" or not args.resume):
+        parser.error("--reviewed-spy-daily-sha256 requires --stage audit and --resume.")
     root = args.run_dir.resolve()
     allowed = Path("data/etf_history").resolve()
     if root.parent != allowed:
@@ -286,7 +301,8 @@ def main(argv=None):
                                  args.retry_entitlements)
                 atomic_json(root / "intraday-complete.json", {"finished_at": datetime.now(timezone.utc).isoformat()})
             if args.stage in {"audit", "all"}:
-                audit(archive, root, window, manifest, inception_dates, (root / "intraday-complete.json").is_file())
+                audit(archive, root, window, manifest, inception_dates, (root / "intraday-complete.json").is_file(),
+                      args.reviewed_spy_daily_sha256)
     except (ValueError, OSError, TimeoutError) as error:
         print(f"ETF acquisition: {error}", file=sys.stderr, flush=True)
         return 1

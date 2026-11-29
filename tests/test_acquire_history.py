@@ -126,3 +126,32 @@ def test_truncated_completed_retry_has_a_second_attempt_and_resumes(tmp_path):
         response = pull(Archive(tmp_path), client, {"ticker": "QQQ"}, [session], "1 D", key)
         assert [len(record["rows"]) for record in response] == [41, 42]
     assert client.attempts == 2
+
+
+def test_offline_audit_accepts_only_the_reviewed_spy_daily_change(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+
+    from equity_backtest import acquire_history
+    from equity_backtest.acquisition_archive import Archive
+
+    spy = acquire_history.SPY_DAILY
+    initial = {spy: "initial", "qqq": "retained"}
+    observed = {spy: "reviewed", "qqq": "retained"}
+    run = {"protected": initial}
+    (tmp_path / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    monkeypatch.setattr(acquire_history, "TICKERS", ())
+    monkeypatch.setattr(acquire_history, "protected_hashes", lambda: dict(observed))
+    archive = Archive(tmp_path)
+
+    with pytest.raises(ValueError, match="changed since run creation"):
+        acquire_history.audit(archive, tmp_path, [], run, {}, True)
+    acquire_history.audit(archive, tmp_path, [], run, {}, True, "reviewed")
+    receipt = json.loads((tmp_path / "manifest.json").read_bytes())
+    assert receipt["run"]["protected"] == initial
+    assert receipt["protected_at_audit_start"] == receipt["protected_at_audit_end"] == observed
+
+    observed["qqq"] = "changed"
+    with pytest.raises(ValueError, match="changed since run creation"):
+        acquire_history.audit(archive, tmp_path, [], run, {}, True, "reviewed")
