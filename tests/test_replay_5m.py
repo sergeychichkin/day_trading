@@ -543,6 +543,73 @@ def test_entry3_overnight_lifecycle(replay, source):
     assert carried.position.pending_stop is None
 
 
+def entry4_day(replay, overrides, *, day=date(2025, 11, 26), lower=101, rules=None,
+               prior_upper=100.009, prior_high=103, **state):
+    session, bars = tape(overrides, day)
+    prior = replay.Entry4Prior(session.open_utc - 63000, prior_upper, prior_high, 102, 101)
+    return replay.replay_day(
+        session, bars, [2] * len(bars), None, 100000, replay.EntrySettings(), replay.AccountSettings(),
+        "trailing_stop", session_lower=lower, entry1_enabled=False,
+        entry4_order_rules=rules or replay.Entry3Settings(), entry4_prior=prior, **state,
+    )
+
+
+@pytest.mark.parametrize("next_day_entry", [False, True])
+@pytest.mark.parametrize(("prior_high", "trigger"), [(110, 111.01), (111, 111.50)])
+def test_entry4_shares_entry3_order_rules(replay, next_day_entry, prior_high, trigger):
+    session, bars = tape()
+    rules = replay.Entry3Settings(start_time=time(14, 30), next_day_entry=next_day_entry)
+    result = entry4_day(replay, {60: (104, 105, 101, 102)}, lower=99.009, rules=rules,
+                        prior_upper=111.001, prior_high=prior_high)
+    submitted, = [event for event in result.events if event.action == "submitted"]
+    shares, _ = replay._size(trigger, 99, 100000, replay.AccountSettings())
+    assert (submitted.time, submitted.entry_number, submitted.trigger, submitted.stop, submitted.shares) == (
+        bars[60].time + 300, 4, trigger, 99, shares,
+    )
+    if next_day_entry:
+        friday = date(2025, 11, 28)
+        next_session, _ = tape(day=friday)
+        assert result.pending_entry.expiry_time == next_session.open_utc + 300
+        held = entry4_day(replay, dict.fromkeys(range(42), (112, 113, 110, 112)),
+                          day=friday, pending_entry=result.pending_entry).position
+        assert (held.entry_number, held.initial_stop, held.shares) == (4, 99, shares)
+    else:
+        assert result.pending_entry is None
+        assert result.events[-1].time == session.close_utc and result.events[-1].action == "expired"
+
+
+@pytest.mark.parametrize("lower", [None, 100])
+def test_entry4_shared_account_priority(replay, lower):
+    session, _ = tape()
+    result = entry4_day(replay, {0: (103, 104, 99, 102), 1: (105, 106, 99, 105), 2: (106, 107, 103, 105)},
+                        lower=lower, entry3=replay.Entry3Settings(enabled=True),
+                        entry3_prior=replay.Entry3Prior(session.open_utc - 63000, 100.009, 0.8, 103))
+    if lower is None:
+        assert [(e.entry_number, e.action) for e in result.events] == [
+            (3, "signal"), (3, "rejected"), (4, "signal"), (4, "rejected"),
+        ]
+        assert result.skip_reasons == {3: "daily_lower_unavailable", 4: "daily_lower_unavailable"}
+    else:
+        assert [(e.entry_number, e.time) for e in result.events if e.action == "submitted"] == [
+            (3, session.open_utc + 300), (4, session.open_utc + 900),
+        ]
+        assert result.completed_trades[0].entry_number == 3
+
+
+@pytest.mark.parametrize("source", [4, 5])
+def test_entry4_carried_position_uses_only_daily_stop_raises(replay, source):
+    bars = dict.fromkeys(range(78), (106, 107, 104, 106))
+    bars[0] = (105, 106, 102, 104)
+    held = entry4_day(replay, bars).position
+    assert held.entry_number == 4
+    carried = entry4_day(replay, dict.fromkeys(range(78), (106, 107, 105, 107)), day=date(2025, 12, 1),
+                         position=held, holding_day=3, prior_lowers=(110, 111),
+                         opening_stop_candidates=(replay.StopCandidate(source, 1, 103),))
+    assert carried.position.active_stop == 103
+    assert [event.adjustment.source for event in carried.events if event.adjustment] == [source]
+    assert carried.position.pending_stop is None
+
+
 def test_exit3_ignores_first_three_bars_and_raises_once(replay):
     monday = date(2025, 12, 1)
     session, _ = tape(day=monday)

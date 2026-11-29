@@ -79,6 +79,22 @@ class Entry3Prior:
 
 
 @dataclass(frozen=True)
+class Entry4Settings:
+    enabled: bool = False
+    fast_ema_period: int = 20
+    slow_ema_period: int = 50
+
+
+@dataclass(frozen=True)
+class Entry4Prior:
+    signal_time: int
+    upper: float
+    high: float
+    fast_ema: float
+    slow_ema: float
+
+
+@dataclass(frozen=True)
 class AccountSettings:
     starting_balance: float | Decimal = 100_000
     risk_pct: float | Decimal = 1
@@ -119,6 +135,8 @@ class OrderEvent:
     prior_signal_time: int | None = None
     prior_upper: float | None = None
     prior_atr_close_ratio: float | None = None
+    prior_fast_ema: float | None = None
+    prior_slow_ema: float | None = None
 
 
 @dataclass(frozen=True)
@@ -277,8 +295,8 @@ def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, eq
     buffered_high = session_high + rules.entry_atr_buffer * atr
     trigger = order_price(buffered_high if trigger_floor is None else max(buffered_high, trigger_floor),
                           account.tick_size, up=True)
-    if number in (1, 3) and stop_level is None:
-        detail = "Order session Daily Lower is unavailable" if number == 3 else "Signal session daily Lower is unavailable"
+    if number in (1, 3, 4) and stop_level is None:
+        detail = "Signal session daily Lower is unavailable" if number == 1 else "Order session Daily Lower is unavailable"
         return reject("daily_lower_unavailable", detail, trigger)
     tick = Fraction(str(account.tick_size))
     stop = float((Fraction(str(stop_level)) // tick) * tick) if math.isfinite(stop_level) else None
@@ -304,6 +322,31 @@ def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, eq
     return order, None
 
 
+def _prepare_ema_entry(number, prior, bar, atr, session_high, session_lower, rules, equity,
+                       account, session, next_bar_open, events):
+    if number == 3:
+        detail = "Prior daily ATR/Close and EMA qualified"
+        indicators = {"prior_atr_close_ratio": prior.atr_close_ratio}
+    else:
+        detail = "Prior daily fast EMA turned green above the slow EMA"
+        indicators = {"prior_fast_ema": prior.fast_ema, "prior_slow_ema": prior.slow_ema}
+    events.append(OrderEvent(bar.time + STEP, "signal", detail, entry_number=number,
+                             prior_signal_time=prior.signal_time, prior_upper=prior.upper, **indicators))
+    stop_level = session_lower
+    stop_source = "Daily Lower"
+    if stop_level is not None:
+        if not math.isfinite(stop_level) or stop_level <= 0:
+            stop_level = None
+        elif prior.upper < stop_level:
+            stop_level = prior.upper
+            stop_source = "Previous session Daily Upper"
+        elif prior.upper == stop_level:
+            stop_source = "Daily Lower and previous session Daily Upper (equal)"
+    return _prepare_entry(number, prior.signal_time, bar, atr, max(session_high, prior.high), stop_level,
+                          rules, equity, account, session, next_bar_open, events, trigger_floor=prior.upper,
+                          stop_source=stop_source, next_day_entry=rules.next_day_entry)
+
+
 def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | None],
                upper: float | None, equity: float | Decimal, entry: EntrySettings, account: AccountSettings,
                exit_mode: ExitMode, *, session_lower: float | None, next_open: tuple[int, float] | None = None,
@@ -314,17 +357,19 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                opening_stop_candidates: tuple[StopCandidate, ...] = (),
                entry2: Entry2Settings | None = None, entry2_prior: Entry2Prior | None = None,
                entry3: Entry3Settings | None = None, entry3_prior: Entry3Prior | None = None,
+               entry4_order_rules: Entry3Settings | None = None, entry4_prior: Entry4Prior | None = None,
                blocked_through: int | None = None, entry1_enabled: bool = True) -> DayResult:
     events: list[OrderEvent] = []
     trades: list[Trade] = []
-    entry1_reason = entry2_reason = entry3_reason = None
+    entry1_reason = entry2_reason = None
+    ema_reasons = {}
 
     def result(open_position=None, pending=None):
         if opening_event is not None:
             # An opening confirmation can share its timestamp with a submission.
             events.insert(0, opening_event)
             events.sort(key=lambda event: event.time)
-        skips = {number: reason for number, reason in ((1, entry1_reason), (2, entry2_reason), (3, entry3_reason))
+        skips = {number: reason for number, reason in ((1, entry1_reason), (2, entry2_reason), *ema_reasons.items())
                  if reason}
         return DayResult(tuple(trades), events, skips, open_position, pending)
 
@@ -335,13 +380,18 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         raise ValueError("ATR and five-minute bars must be aligned.")
     if exit_mode != "trailing_stop" or entry2 is None or not entry2.enabled:
         entry2 = None
-    if exit_mode != "trailing_stop" or entry3 is None or not entry3.enabled:
-        entry3 = None
-    entry3_ready = (entry3 is not None and entry3_prior is not None
-                    and math.isfinite(entry3_prior.upper) and entry3_prior.upper > 0
-                    and math.isfinite(entry3_prior.high) and entry3_prior.high > 0)
-    if entry3 is not None and not entry3_ready:
-        entry3_reason = "entry3_prior_unqualified"
+    ema_entries = {}
+    ema_ready = {}
+    if exit_mode == "trailing_stop":
+        if entry3 is not None and entry3.enabled:
+            ema_entries[3] = (entry3, entry3_prior)
+        if entry4_order_rules is not None:
+            ema_entries[4] = (entry4_order_rules, entry4_prior)
+        for number, (rules, prior) in ema_entries.items():
+            if prior is not None and all(math.isfinite(price) and price > 0 for price in (prior.upper, prior.high)):
+                ema_ready[number] = (rules, prior)
+            else:
+                ema_reasons[number] = f"entry{number}_prior_unqualified"
     if exit_mode == "next_session_open" and next_open is None and pending_entry is None:
         entry1_reason = "next_open_unavailable"
         return result()
@@ -374,7 +424,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             entry_date = datetime.fromtimestamp(position.entry_time, NEW_YORK).date()
             holding_day = len(sessions(entry_date, session.date))
         level = None
-        if exit3_enabled and position.entry_number != 3 and 3 <= holding_day <= exit3_max_holding_days:
+        if exit3_enabled and position.entry_number not in (3, 4) and 3 <= holding_day <= exit3_max_holding_days:
             level = max((value for value in prior_lowers if value is not None), default=None)
         trade = _advance(position, session, bars, atrs, 0, account, exit_mode, next_open, events,
                          level=level, last_exit3_day=holding_day == exit3_max_holding_days,
@@ -407,7 +457,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
     if exit_mode == "next_session_open" and next_open is None:
         entry1_reason = "next_open_unavailable"
         return result()
-    if entry1_enabled and upper is None and entry2 is None and entry3 is None:
+    if entry1_enabled and upper is None and entry2 is None and not ema_entries:
         entry1_reason = "daily_upper_unavailable"
         return result()
     if equity <= 0:
@@ -415,8 +465,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             entry1_reason = "cash_unavailable"
         if entry2 is not None:
             entry2_reason = entry2_reason or "cash_unavailable"
-        if entry3_ready:
-            entry3_reason = "cash_unavailable"
+        ema_reasons.update(dict.fromkeys(ema_ready, "cash_unavailable"))
         return result()
 
     daily_upper = _decimal(upper) if upper is not None else None
@@ -427,8 +476,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         entry1_reason = "daily_upper_unavailable" if upper is None else "no_signal"
     if entry2_ready:
         entry2_reason = "no_bear"
-    if entry3_ready:
-        entry3_reason = "no_bear"
+    ema_reasons.update(dict.fromkeys(ema_ready, "no_bear"))
     session_high = 0.0
     for index, (bar, atr, (weighted, volume)) in enumerate(zip(bars, atrs, session_vwap_totals(bars), strict=True)):
         session_high = max(session_high, bar.high)
@@ -460,30 +508,19 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             order, entry2_reason = _prepare_entry(2, bars[0].time, bar, atr, session_high, entry2_prior.upper,
                                                   entry2, equity, account, session, next_bar_open, events,
                                                   trigger_floor=entry2_prior.close)
-        if order is None and entry3_ready and local >= entry3.start_time:
-            entry3_ready = False
-            events.append(OrderEvent(
-                bar.time + STEP, "signal", "Prior daily ATR/Close and EMA qualified",
-                entry_number=3, prior_signal_time=entry3_prior.signal_time, prior_upper=entry3_prior.upper,
-                prior_atr_close_ratio=entry3_prior.atr_close_ratio,
-            ))
-            stop_level = session_lower
-            stop_source = "Daily Lower"
-            if stop_level is not None:
-                if not math.isfinite(stop_level) or stop_level <= 0:
-                    stop_level = None
-                elif entry3_prior.upper < stop_level:
-                    stop_level = entry3_prior.upper
-                    stop_source = "Previous session Daily Upper"
-                elif entry3_prior.upper == stop_level:
-                    stop_source = "Daily Lower and previous session Daily Upper (equal)"
-            reference_high = max(session_high, entry3_prior.high)
-            order, entry3_reason = _prepare_entry(3, entry3_prior.signal_time, bar, atr, reference_high,
-                                                  stop_level, entry3, equity, account, session,
-                                                  next_bar_open, events, trigger_floor=entry3_prior.upper,
-                                                  stop_source=stop_source, next_day_entry=entry3.next_day_entry)
         if order is None:
-            if entry1_done and not entry2_ready and not entry3_ready:
+            for number, (rules, prior) in tuple(ema_ready.items()):
+                if local < rules.start_time:
+                    continue
+                del ema_ready[number]
+                order, ema_reasons[number] = _prepare_ema_entry(
+                    number, prior, bar, atr, session_high, session_lower, rules, equity,
+                    account, session, next_bar_open, events,
+                )
+                if order is not None:
+                    break
+        if order is None:
+            if entry1_done and not entry2_ready and not ema_ready:
                 return result()
             continue
 
@@ -504,7 +541,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             elif order.entry_number == 2:
                 entry2_reason = "unaffordable_gap"
             else:
-                entry3_reason = "unaffordable_gap"
+                ema_reasons[order.entry_number] = "unaffordable_gap"
             first_signal_time = bars[fill_index].time + STEP
         else:
             trade = _advance(position, session, bars, atrs, fill_index, account, exit_mode, next_open, events)
@@ -513,15 +550,14 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             trades.append(trade)
             first_signal_time = trade.exit_time + STEP
             equity = _decimal(equity) + trade.pnl
-        if (entry1_done and not entry2_ready and not entry3_ready) or first_signal_time >= session.close_utc:
+        if (entry1_done and not entry2_ready and not ema_ready) or first_signal_time >= session.close_utc:
             return result()
         if equity <= 0:
             if not entry1_done:
                 entry1_reason = "cash_unavailable"
             if entry2_ready:
                 entry2_reason = "cash_unavailable"
-            if entry3_ready:
-                entry3_reason = "cash_unavailable"
+            ema_reasons.update(dict.fromkeys(ema_ready, "cash_unavailable"))
             return result()
     return result()
 
