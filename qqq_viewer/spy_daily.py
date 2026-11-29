@@ -30,16 +30,16 @@ def _completed_dates(now: datetime) -> list[date]:
     return [day.date() for day in schedule.index[schedule["market_close"] <= now]]
 
 
-def _normalize(frame: pd.DataFrame, expected: set[date]) -> dict[date, tuple]:
+def _normalize(frame: pd.DataFrame, expected: set[date], ticker: str = "SPY") -> dict[date, tuple]:
     if frame.empty:
-        raise ValueError("Yahoo Finance returned no SPY daily bars.")
+        raise ValueError(f"Yahoo Finance returned no {ticker} daily bars.")
     if isinstance(frame.columns, pd.MultiIndex):
         for level in range(frame.columns.nlevels):
-            if "SPY" in frame.columns.get_level_values(level):
-                frame = frame.xs("SPY", level=level, axis=1)
+            if ticker in frame.columns.get_level_values(level):
+                frame = frame.xs(ticker, level=level, axis=1)
                 break
     if not set(OHLCV).issubset(frame.columns):
-        raise ValueError("Yahoo Finance did not return all SPY OHLCV columns.")
+        raise ValueError(f"Yahoo Finance did not return all {ticker} OHLCV columns.")
 
     bars = {}
     for timestamp, *raw in frame[OHLCV].itertuples():
@@ -49,13 +49,13 @@ def _normalize(frame: pd.DataFrame, expected: set[date]) -> dict[date, tuple]:
         try:
             open_, high, low, close, volume = (float(value) for value in raw)
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid Yahoo Finance SPY bar for {day}.") from exc
+            raise ValueError(f"Invalid Yahoo Finance {ticker} bar for {day}.") from exc
         if (day in bars or not all(math.isfinite(value) for value in (open_, high, low, close, volume))
                 or not 0 < low <= min(open_, close) <= max(open_, close) <= high or volume < 0):
-            raise ValueError(f"Invalid or duplicate Yahoo Finance SPY bar for {day}.")
+            raise ValueError(f"Invalid or duplicate Yahoo Finance {ticker} bar for {day}.")
         bars[day] = (open_, high, low, close, volume)
     if not bars:
-        raise ValueError("Yahoo Finance returned no completed SPY daily bars.")
+        raise ValueError(f"Yahoo Finance returned no completed {ticker} daily bars.")
     return bars
 
 
@@ -120,15 +120,20 @@ def _write_snapshot(path: Path, snapshot: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _publish(path: Path, candidate: dict) -> None:
+def _publish(path: Path, candidate: dict, *, validate_identity: Callable | None = None) -> None:
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(path) + ".lock", timeout=5):
         try:
             previous = json.loads(path.read_bytes())
+        except (FileNotFoundError, ValueError):
+            previous = None
+        if isinstance(previous, dict) and validate_identity is not None:
+            validate_identity(previous)
+        try:
             through = date.fromisoformat(previous["through"]).isoformat()
             known_dates = {date.fromisoformat(bar["time"]).isoformat() for bar in previous["bars"]}
-        except (FileNotFoundError, ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError):
             # A missing or malformed file has no usable snapshot to preserve.
             pass
         else:
