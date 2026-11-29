@@ -22,6 +22,11 @@ atr_sma_period = 60
 entry_atr_buffer = 0.25
 next_day_entry = false
 
+[entry4]
+enabled = false
+fast_ema_period = 20
+slow_ema_period = 50
+
 [account]
 starting_balance = 100000
 risk_pct = 1

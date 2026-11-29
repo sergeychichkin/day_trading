@@ -235,6 +235,95 @@ def test_entry3_daily_qualification(runner, condition, qualifies):
     assert changed[str(today)] == stats[str(today)]
 
 
+def entry4_daily_rows(prior):
+    rows, history = entry3_daily_rows(prior)
+    for session, close in zip(history, [100] * (len(history) - 4) + [104, 103, 102.8, 104], strict=True):
+        rows[str(session.date)]["close"] = close
+    return rows, history
+
+
+@pytest.mark.parametrize(("condition", "qualifies"), [
+    ("above_before_flip", True), ("equal", False), ("slow_above", False),
+    ("already_green", False), ("slow_warmup", False), ("gap", False), ("invalid", False),
+])
+def test_entry4_daily_qualification(runner, condition, qualifies):
+    prior, today = date(2025, 11, 28), date(2025, 12, 1)
+    rows, history = entry4_daily_rows(prior)
+    slow_period = 3
+    if condition == "equal":
+        slow_period = 2
+    elif condition == "slow_above":
+        for session in history[:-4]:
+            rows[str(session.date)]["close"] = 105
+        rows[str(prior)]["close"] = 103.3
+    elif condition == "already_green":
+        for session, close in zip(history[-4:], [104, 105, 106, 107], strict=True):
+            rows[str(session.date)]["close"] = close
+    elif condition == "slow_warmup":
+        slow_period = 50
+    elif condition == "gap":
+        del rows[str(history[-2].date)]
+    elif condition == "invalid":
+        rows[str(history[-2].date)]["close"] = 0
+    rows[str(today)] = {"open": 100, "high": 110, "low": 90, "close": 109}
+    entry3 = runner.Entry3Settings(enabled=True, ema_period=4, atr_sma_period=2)
+    entry4 = runner.Entry4Settings(enabled=True, fast_ema_period=2, slow_ema_period=slow_period)
+    baseline, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3)
+    stats, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3, entry4=entry4)
+    facts = stats[str(today)]
+    assert ("entry4_signal_time" in facts) is qualifies
+    if qualifies:
+        assert facts["entry4_fast_ema"] == pytest.approx(103.60987654320988)
+        assert facts["entry4_slow_ema"] == pytest.approx(103.325)
+    assert {key: value for key, value in facts.items() if not key.startswith("entry4_")} == baseline[str(today)]
+    rows[str(today)]["close"] = 91
+    changed, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3, entry4=entry4)
+    assert changed[str(today)] == facts
+
+
+@pytest.mark.parametrize("bad", ["enabled=0", "fast_ema_period=0", "slow_ema_period=true", "slow_ema_period=1.5"])
+def test_entry4_invalid_settings(runner, replay_files, bad):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + f"[entry4]\n{bad}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="entry4"):
+        runner.load_settings(config)
+
+
+@pytest.mark.parametrize("entry3_enabled", [False, True])
+def test_entry4_configuration_and_replay(runner, replay_files, entry3_enabled):
+    store, daily, config = replay_files
+    friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
+    rows, _ = entry4_daily_rows(friday.date)
+    rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102, "lower": 99}
+    daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
+    original = runner.load_settings(config)
+    assert original.entry4 == runner.Entry4Settings()
+    config.write_text(config.read_text() + f"[entry3]\nenabled={str(entry3_enabled).lower()}\n"
+                      'start_time="14:30"\nnext_day_entry=false\n'
+                      "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n", encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET open=103,high=104,close=100 WHERE time=?", (monday.open_utc + 300 * 60,))
+        db.execute("UPDATE metadata SET value=? WHERE key='verified_contiguous_start'", (str(monday.date),))
+    settings = replace(runner.load_settings(config), exit4=True, exit5=True)
+    assert settings.entry4 == runner.Entry4Settings(True, 2, 3)
+    data = runner.run(settings, monday.date, monday.date)
+    cases = {case["id"]: case for case in data["scenarios"] if case["exit_mode"] == "trailing_stop"}
+    entries = [1] + ([3] if entry3_enabled else []) + [4]
+    assert list(cases) == [*(f"entry{number}" for number in entries), "trailing_stop"]
+    assert cases["trailing_stop"]["entry_numbers"] == entries
+    events = cases["entry4"]["events"]
+    assert [event["action"] for event in events] == ["signal", "submitted", "activated", "expired"]
+    assert events[1]["time"] == monday.open_utc + 300 * 61
+    assert events[-1]["time"] == monday.close_utc
+    assert events[0]["prior_fast_ema"] > events[0]["prior_slow_ema"]
+    retained, = data["coverage"]["retained_inputs"]
+    assert "entry4_prior_open_check" in retained["roles"]
+    assert data["coverage"]["fingerprinted_bars"] == 42 + 78
+    assert runner.output_path(None, settings, data["coverage"]).name.startswith(
+        "SPY_5m_" + "_".join(f"entry{number}" for number in entries) + "_",
+    )
+
+
 def test_entry3_prior_at_publication_boundary(runner, replay_files):
     store, daily, config = replay_files
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))

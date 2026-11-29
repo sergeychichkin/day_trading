@@ -21,7 +21,7 @@ from pathlib import Path
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
 from .replay_5m import (
-    AccountSettings, Entry2Settings, Entry3Prior, Entry3Settings, EntrySettings, StopCandidate,
+    AccountSettings, Entry2Settings, Entry3Prior, Entry3Settings, Entry4Prior, Entry4Settings, EntrySettings, StopCandidate,
     qualify_entry2_prior, replay_day, session_vwap_totals,
 )
 from .report_5m import _validate_windows_output_name
@@ -67,6 +67,7 @@ class BacktestSettings:
     contract_id: int | None = None
     entry2: Entry2Settings = Entry2Settings()
     entry3: Entry3Settings = Entry3Settings()
+    entry4: Entry4Settings = Entry4Settings()
 
     @property
     def managed_entry2(self) -> bool:
@@ -77,8 +78,13 @@ class BacktestSettings:
         return self.entry3.enabled and (self.trailing_stop or self.exit4 or self.exit5)
 
     @property
+    def managed_entry4(self) -> bool:
+        return self.entry4.enabled and (self.trailing_stop or self.exit4 or self.exit5)
+
+    @property
     def managed_entries(self) -> list[int]:
-        return [1] + [number for number, enabled in ((2, self.managed_entry2), (3, self.managed_entry3)) if enabled]
+        enabled = ((2, self.managed_entry2), (3, self.managed_entry3), (4, self.managed_entry4))
+        return [1] + [number for number, active in enabled if active]
 
 
 def _table(config, name, allowed):
@@ -171,6 +177,16 @@ def _settings_entry3(data):
     return entry
 
 
+def _settings_entry4(data):
+    values = _table(data, "entry4", [field.name for field in fields(Entry4Settings)])
+    if "enabled" in values and type(values["enabled"]) is not bool:
+        raise ValueError("entry4.enabled must be a boolean.")
+    for key in ("fast_ema_period", "slow_ema_period"):
+        if key in values:
+            values[key] = _days(values[key], f"entry4.{key}")
+    return Entry4Settings(**values)
+
+
 def _daily_stop_settings(data, name):
     values = _table(data, name, ["lookback", "atr_multiplier"])
     lookback = _days(values.get("lookback", 4), f"{name}.lookback")
@@ -200,7 +216,7 @@ def load_settings(path: Path) -> BacktestSettings:
     with path.open("rb") as file:
         data = tomllib.load(file, parse_float=Decimal)
     if set(data) - {"ticker", "contract_id", "intraday_cache", "daily_cache", "entry1", "account", "exits", "chart",
-                    "entry2", "entry3", "exit3", "exit4", "exit5"}:
+                    "entry2", "entry3", "entry4", "exit3", "exit4", "exit5"}:
         raise ValueError("Five-minute settings contain an unknown top-level key.")
     ticker = _ticker(data.get("ticker"))
     contract_id = _contract_id(ticker, data.get("contract_id"))
@@ -242,7 +258,7 @@ def load_settings(path: Path) -> BacktestSettings:
         raise ValueError("Enable at least one exit with boolean settings.")
     exit3 = _table(data, "exit3", ["max_holding_days"])
     return BacktestSettings(ticker, *inputs, entry, account, chart=ChartSettings(**chart), contract_id=contract_id,
-                            entry2=_settings_entry2(data), entry3=_settings_entry3(data),
+                            entry2=_settings_entry2(data), entry3=_settings_entry3(data), entry4=_settings_entry4(data),
                             exit3_max_holding_days=_days(exit3.get("max_holding_days", 9), "exit3.max_holding_days"),
                             exit4_settings=_daily_stop_settings(data, "exit4"),
                             exit5_settings=_daily_stop_settings(data, "exit5"), **exits)
@@ -277,7 +293,33 @@ def _daily_snapshot(path, ticker):
     return daily, digest
 
 
-def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | None = None):
+class _DailyEMA:
+    def __init__(self, period):
+        self.period = period
+        self.reset()
+
+    def reset(self):
+        self.seed = []
+        self.value = self.direction = None
+
+    def update(self, close):
+        if self.value is None:
+            self.seed.append(close)
+            if len(self.seed) == self.period:
+                self.value = sum(self.seed) / self.period
+            return False
+        updated = self.value + (close - self.value) * (2 / (self.period + 1))
+        turned_green = self.direction == "down" and updated > self.value
+        if updated > self.value:
+            self.direction = "up"
+        elif updated < self.value:
+            self.direction = "down"
+        self.value = updated
+        return turned_green
+
+
+def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | None = None,
+                   entry4: Entry4Settings | None = None):
     if not daily:
         return {}, {}
     calendar = sessions(date.fromisoformat(min(daily)), end)
@@ -285,9 +327,13 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
     opening_stops = {}
     atr = WilderATR(20)
     volumes = deque(maxlen=20)
+    entry3 = entry3 if entry3 and entry3.enabled else None
+    entry4 = entry4 if entry4 and entry4.enabled else None
     atr_percentages = deque(maxlen=min(entry3.atr_sma_period, len(calendar)) if entry3 else 0)
-    ema_seed = []
-    ema = ema_direction = None
+    ema_periods = {entry3.ema_period} if entry3 else set()
+    if entry4:
+        ema_periods.update((entry4.fast_ema_period, entry4.slow_ema_period))
+    emas = {period: _DailyEMA(period) for period in ema_periods}
     streak = 0
     bear_streak = 0
     lows = deque(maxlen=min(len(calendar), max((rule.lookback for _, rule in rules), default=0)))
@@ -305,8 +351,8 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
             atr = WilderATR(20)
             volumes.clear()
             atr_percentages.clear()
-            ema_seed.clear()
-            ema = ema_direction = None
+            for ema in emas.values():
+                ema.reset()
             streak = 0
             bear_streak = 0
             lows.clear()
@@ -358,28 +404,21 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
             "body_atr20_ratio": abs(close - opening) / atr_value if atr_value else None,
             "atr20_close_pct": atr_close_pct,
         }
-        if entry3 is not None and entry3.enabled:
-            was_red = ema_direction == "down"
-            if ema is None:
-                ema_seed.append(close)
-                if len(ema_seed) == entry3.ema_period:
-                    ema = sum(ema_seed) / entry3.ema_period
-            else:
-                updated = ema + (close - ema) * (2 / (entry3.ema_period + 1))
-                if updated > ema:
-                    ema_direction = "up"
-                elif updated < ema:
-                    ema_direction = "down"
-                ema = updated
-            if atr_close_pct is not None:
-                percent = Fraction(str(atr_close_pct))
-                atr_percentages.append(percent)
-                if was_red and ema_direction == "up" and len(atr_percentages) == entry3.atr_sma_period:
-                    total = sum(atr_percentages)
-                    scaled = percent * entry3.atr_sma_period
-                    if scaled < total:
-                        previous["entry3_atr_close_ratio"] = float(scaled / total)
-                        previous["entry3_signal_time"] = session.close_utc
+        upturns = {period for period, ema in emas.items() if ema.update(close)}
+        if entry3 and atr_close_pct is not None:
+            percent = Fraction(str(atr_close_pct))
+            atr_percentages.append(percent)
+            if entry3.ema_period in upturns and len(atr_percentages) == entry3.atr_sma_period:
+                total = sum(atr_percentages)
+                scaled = percent * entry3.atr_sma_period
+                if scaled < total:
+                    previous["entry3_atr_close_ratio"] = float(scaled / total)
+                    previous["entry3_signal_time"] = session.close_utc
+        if entry4 and entry4.fast_ema_period in upturns:
+            fast = emas[entry4.fast_ema_period].value
+            slow = emas[entry4.slow_ema_period].value
+            if slow is not None and fast > slow:
+                previous.update(entry4_signal_time=session.close_utc, entry4_fast_ema=fast, entry4_slow_ema=slow)
     return stats, opening_stops
 
 
@@ -558,6 +597,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         raise ValueError("Enable at least one exit.")
     runs = [(mode, label, mode, [1]) for mode, label in labels.items()]
     managed_entries = settings.managed_entries
+    ema_entries = [number for number in managed_entries if number in (3, 4)]
     if len(managed_entries) > 1:
         runs = [run for run in runs if run[0] != "trailing_stop"] + [
             (f"entry{number}", f"Entry {number}", "trailing_stop", [number]) for number in managed_entries
@@ -616,6 +656,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         daily_stats, opening_stops = _daily_context(
             daily, signal_end, daily_rules, settings.account.tick_size,
             entry3=settings.entry3 if settings.managed_entry3 else None,
+            entry4=settings.entry4 if settings.managed_entry4 else None,
         )
 
         def entry2_qualification(day, following, bars, averages):
@@ -653,10 +694,11 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         volumes.extend(Decimal(str(bar.volume)) for bar in seed)
                         roles.append("volume_sma_seed")
                         seed_count = len(seed)
-                    if seed_volume and settings.managed_entry3:
+                    if seed_volume and ema_entries:
                         prior_intraday_open = prior_bars[0].open
-                        if (daily_stats.get(str(first)) or {}).get("entry3_signal_time") is not None:
-                            roles.append("entry3_prior_open_check")
+                        stats = daily_stats.get(str(first)) or {}
+                        roles.extend(f"entry{number}_prior_open_check" for number in ema_entries
+                                     if f"entry{number}_signal_time" in stats)
                     if seed_volume and settings.managed_entry2:
                         prior_warmup = deque(maxlen=20)
                         earlier = next(iter(retained.values()), None)
@@ -709,16 +751,21 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             volume_averages = _volume_averages(bars, volumes)
             day = session.date.isoformat()
             entry2_prior = previous_entry2
-            entry3_prior = None
-            if settings.managed_entry3:
-                stats = daily_stats.get(day)
-                if stats is not None and "entry3_signal_time" in stats:
+            entry3_prior = entry4_prior = None
+            if ema_entries:
+                stats = daily_stats.get(day) or {}
+                if any(f"entry{number}_signal_time" in stats for number in ema_entries):
                     prior_row = daily[stats["date"]]
                     opening = prior_intraday_open if prior_intraday_open is not None else prior_row["open"]
                     prior_upper, _, _ = _levels(prior_row, opening)
                     if prior_upper is not None:
-                        entry3_prior = Entry3Prior(stats["entry3_signal_time"], prior_upper,
-                                                   stats["entry3_atr_close_ratio"], float(prior_row["high"]))
+                        prior_high = float(prior_row["high"])
+                        if "entry3_signal_time" in stats:
+                            entry3_prior = Entry3Prior(stats["entry3_signal_time"], prior_upper,
+                                                       stats["entry3_atr_close_ratio"], prior_high)
+                        if "entry4_signal_time" in stats:
+                            entry4_prior = Entry4Prior(stats["entry4_signal_time"], prior_upper, prior_high,
+                                                       stats["entry4_fast_ema"], stats["entry4_slow_ema"])
                 prior_intraday_open = bars[0].open
             if settings.managed_entry2 and following is not None and following != tail:
                 previous_entry2 = entry2_qualification(day, following, bars, volume_averages)
@@ -752,6 +799,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                     trailing = mode == "trailing_stop"
                     use_entry2 = 2 in case["entry_numbers"]
                     use_entry3 = 3 in case["entry_numbers"]
+                    use_entry4 = 4 in case["entry_numbers"]
                     upcoming = following or candidate
                     result = replay_day(
                         session, bars, atrs, chart_session["upper"], equity, settings.entry, settings.account, mode,
@@ -766,6 +814,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         entry2_prior=entry2_prior if use_entry2 else None,
                         entry3=settings.entry3 if use_entry3 else None,
                         entry3_prior=entry3_prior if use_entry3 else None,
+                        entry4_order_rules=settings.entry3 if use_entry4 else None,
+                        entry4_prior=entry4_prior if use_entry4 else None,
                         blocked_through=blocked_through[case_id],
                         entry1_enabled=1 in case["entry_numbers"],
                     )
@@ -795,6 +845,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                             del record["prior_signal_time"], record["prior_upper"]
                         if event.prior_atr_close_ratio is None:
                             del record["prior_atr_close_ratio"]
+                        if event.prior_fast_ema is None:
+                            del record["prior_fast_ema"], record["prior_slow_ema"]
                         case["events"].append(record)
                     for trade in result.completed_trades:
                         if trade.exit_time > session.close_utc:
@@ -804,7 +856,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         entry_date = _ny_date(trade.entry_time)
                         exit_date = _ny_date(trade.exit_time)
                         signal_date = _ny_date(trade.signal_time)
-                        prior_daily = daily_stats.get(_ny_date(trade.bear_time) if trade.entry_number == 3 else signal_date)
+                        prior_daily = daily_stats.get(_ny_date(trade.bear_time) if trade.entry_number in (3, 4) else signal_date)
                         if prior_daily is not None and prior_daily["volume_sma20_ratio"] is not None:
                             prior_daily = {**prior_daily, "volume_sma20_ratio": float(prior_daily["volume_sma20_ratio"])}
                         case["trades"].append({**asdict(trade), "date": entry_date,
