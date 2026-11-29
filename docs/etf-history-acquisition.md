@@ -15,6 +15,19 @@ From the repository root, use a new directory directly under `data/etf_history/`
 
 Use `--stage daily`, `--stage intraday` or `--stage audit` to run one part. Auditing is offline and uses the archive already in the run directory. The first run freezes the cutoff and provider settings. Resume reuses completed requests and keeps attempted failures in the archive. Historical requests start at least two seconds apart across the TWS connections. `--workers` sets how many responses can be in flight, from 1 to 6. Twelve-month windows that fail to verify a session fall back to monthly and then per-session requests. IBKR historical availability and provider response times vary by period and contract. [IBKR historical bar documentation](https://www.interactivebrokers.com/docs/tws-api/doc/md/historical-bars) · [IBKR market data limits](https://www.interactivebrokers.com/docs/tws-api/doc/md/market-data-limitations)
 
+## Stock history and earnings dates
+
+Use `--preset stocks` with a new directory under `data/stock_history/`. This preset includes GOOGL Class A and the other 19 stocks in the [stock coverage report](stock-coverage-2026-11-27.md).
+
+```powershell
+.\.venv\Scripts\python.exe -m equity_backtest.acquire_history --preset stocks --run-dir data/stock_history/stocks_2007_run --port 7497 --volume-unit shares
+.\.venv\Scripts\python.exe -m equity_backtest.acquire_history --preset stocks --run-dir data/stock_history/stocks_2007_run --port 7497 --volume-unit shares --resume
+```
+
+The stock preset also supports `--stage earnings`. It uses a `yfinance` version with the paginated `get_earnings_dates` API, such as 1.8.0. Each `earnings/<ticker>.csv` has one `earnings_date` column in `YYYY-MM-DD` format. `earnings/coverage.json` gives the number of dates, the available interval and why paging stopped. An empty or unavailable page bounds what Yahoo returned for that run. The audit checks the CSVs against the archived pages and uses the recorded outcomes of all three stages before publishing stock replay inputs. The TWS gap ledger is the handoff for later Sierra repair.
+
+## Audit publication
+
 An audit run before acquisition completes writes a dated progress directory. The final audit publishes verified bundles and seals the source archive for the run. If access rights change during an unpublished run, use `--retry-entitlements` with `--resume` to retry windows previously denied by TWS.
 
 If a separate SPY daily refresh changed `data/spy_daily.json` during collection, review its SHA-256 and pass that exact value with `--reviewed-spy-daily-sha256` on a resumed `--stage audit` run. ETF replay uses the archived Yahoo snapshots. The manifest records the original cache hashes and checks the observed hashes at both ends of the offline audit.

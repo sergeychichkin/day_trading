@@ -74,3 +74,19 @@ PFF and TLT account for 380,399 missing or unusable slots. July 27, 2009 was a s
 - [Published replay configs](../data/etf_history/etf_2007_to_2026-11-27/replay/)
 
 The configured share-volume unit matches the existing verified QQQ one-minute cache on five independently compared November 2026 sessions. The existing SPY daily cache changed between acquisition and audit. The manifest retains the acquisition-start hash and the verified audit-start and audit-end hashes. The offline audit used the run-specific Yahoo and TWS archive. See the [acquisition and audit workflow](etf-history-acquisition.md).
+
+## QQQ replay with Sierra Chart gap fills
+
+A separate QQQ replay combines the 5,003 verified TWS sessions with five complete Sierra sessions. It spans January 3, 2007 through November 27, 2026 with 5,008 sessions and 389,076 five-minute bars. Sierra’s local QQQ file starts on May 5, 2008. TWS supplies the earlier sessions. The Yahoo daily snapshot supplies usable strategy levels for 4,998 sessions after its indicator warmup. [QQQ replay config](../data/etf_history/qqq_tws_sierra_2026-11-27/replay/QQQ/config.toml) · [Recovery manifest](../data/etf_history/qqq_tws_sierra_2026-11-27/manifest.json)
+
+| Sierra session | Usable TWS bars before repair | Sierra replacement bars | Sierra/TWS volume on shared bars |
+| --- | ---: | ---: | ---: |
+| 2009-09-28 | 77 | 78 | 1.948× |
+| 2017-01-05 | 61 | 78 | 1.002× |
+| 2018-09-17 | 57 | 78 | 1.007× |
+| 2019-08-05 | 48 | 78 | 0.943× |
+| 2019-09-13 | 64 | 78 | 0.943× |
+
+Each replacement covers all 390 regular-session minutes. The median relative close difference was zero on overlapping five-minute bars for all five dates. Sierra five-minute WAP uses the volume-weighted typical price of its source bars. The recovered September 28, 2009 session reports 136.7 million Sierra regular-session shares versus 84.5 million Yahoo daily shares. The preceding control session also had 1.894× TWS volume on overlapping bars. The replay preserves source volume, so treat results sensitive to volume on the September 2009 replacement with care.
+
+The Sierra extract preserves a one-second timestamp reversal within one five-minute bucket on September 17, 2018. A separate aggregation copy orders that pair by timestamp and retains both same-time source fragments. The manifest records the difference and seals both files. [Raw Sierra extract](../data/etf_history/qqq_tws_sierra_2026-11-27/QQQ-target-sessions.scid) · [Combined session audit](../data/etf_history/qqq_tws_sierra_2026-11-27/audit/sessions.csv)

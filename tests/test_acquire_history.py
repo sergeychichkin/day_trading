@@ -3,6 +3,84 @@ from datetime import date, datetime, timezone
 from equity_backtest.history_5m import FiveMinuteBar, expected_times, sessions
 
 
+def test_stock_preset_and_legacy_etf_resume(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from equity_backtest import acquire_history as m
+    from equity_backtest.acquisition_archive import atomic_json
+
+    monkeypatch.setattr(m, 'PROTECTED', ())
+    options = dict(port=7497, volume_unit='shares', through=date(2025, 11, 28))
+    stock = m.run_arguments(Namespace(preset='stocks', resume=False, **options), tmp_path)
+    assert stock['tickers'] == 'QCOM GOOGL MSFT ORCL INTC CSCO AMZN AAPL NVDA TSLA META AVGO AMD MU NFLX JPM WMT JNJ XOM PG'.split()
+    assert stock['inception']['TSLA']['date'] == '2010-06-29'
+    assert stock['through'] == '2025-11-28'
+    assert m.run_arguments(Namespace(preset='stocks', resume=True, **options), tmp_path) == stock
+    legacy = {**stock, 'tickers': list(m.TICKERS), 'inception': {}}
+    legacy.pop('preset')
+    atomic_json(tmp_path / 'run.json', legacy)
+    assert m.run_arguments(Namespace(preset='etfs', resume=True, **options), tmp_path) == legacy
+
+
+def test_stock_resume_rejects_scope_changes(tmp_path, monkeypatch):
+    from argparse import Namespace
+    import pytest
+    from equity_backtest import acquire_history as m
+    from equity_backtest.acquisition_archive import atomic_json
+
+    monkeypatch.chdir(tmp_path)
+    options = dict(preset='stocks', port=7497, volume_unit='shares', through=date(2025, 11, 28))
+    stock = m.run_arguments(Namespace(resume=False, **options), tmp_path)
+    for change in ({'port': 7496}, {'volume_unit': 'lots'}, {'through': date(2025, 11, 26)}):
+        with pytest.raises(ValueError, match='frozen run'):
+            m.run_arguments(Namespace(resume=True, **(options | change)), tmp_path)
+    stock['tickers'][1] = 'GOOG'
+    atomic_json(tmp_path / 'run.json', stock)
+    with pytest.raises(ValueError, match='frozen run'):
+        m.run_arguments(Namespace(resume=True, **options), tmp_path)
+    with pytest.raises(SystemExit) as error:
+        m.main(['--preset', 'stocks', '--run-dir', 'data/etf_history/wrong', '--volume-unit', 'shares'])
+    assert error.value.code == 2
+
+
+def test_stock_audit_waits_for_earnings_outcomes(tmp_path):
+    from equity_backtest.acquire_history import publication_ready
+    from equity_backtest.acquisition_archive import Archive
+
+    archive = Archive(tmp_path)
+    (tmp_path / "intraday-complete.json").touch()
+    (tmp_path / "daily").mkdir()
+    (tmp_path / "daily/GOOGL.json").touch()
+    archive.save("GOOGL", "yahoo", "daily", {"status": "complete"})
+    stock = {"preset": "stocks", "tickers": ["GOOGL"]}
+    assert not publication_ready(archive, tmp_path, stock, {})
+    (tmp_path / "earnings").mkdir()
+    (tmp_path / "earnings/GOOGL.csv").touch()
+    assert publication_ready(archive, tmp_path, stock, {"GOOGL": {"stop_reason": "no_table"}})
+    assert publication_ready(archive, tmp_path, {"tickers": []}, {})
+
+
+def test_sealed_stock_audit_checks_replay_hashes(tmp_path, monkeypatch):
+    from equity_backtest import acquire_history as m
+    from equity_backtest.acquisition_archive import atomic_json, sha256_file
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data/stock_history/run"
+    bundle = root / "replay/GOOGL"
+    bundle.mkdir(parents=True)
+    opts = ["--preset", "stocks", "--run-dir", str(root), "--volume-unit", "shares", "--stage", "audit",
+            "--through", "2025-11-28"]
+    config = bundle / "config.toml"
+    config.write_text("original", encoding="utf-8")
+    from argparse import Namespace
+    m.run_arguments(Namespace(preset="stocks", resume=False, port=7497, volume_unit="shares",
+                              through=date(2025, 11, 28)), root)
+    atomic_json(root / "manifest.json", {"hashes": {}, "symbols": [
+        {"summary": {"ticker": "GOOGL"}, "publication": {"hashes": {"config.toml": sha256_file(config)}}}]})
+    assert m.main([*opts, "--resume"]) == 0
+    config.write_text("edited", encoding="utf-8")
+    assert m.main([*opts, "--resume"]) == 1
+
+
 def test_cutoff_and_exact_roster():
     from equity_backtest.acquire_history import TICKERS, cutoff_at
 
@@ -139,9 +217,8 @@ def test_offline_audit_accepts_only_the_reviewed_spy_daily_change(tmp_path, monk
     spy = acquire_history.SPY_DAILY
     initial = {spy: "initial", "qqq": "retained"}
     observed = {spy: "reviewed", "qqq": "retained"}
-    run = {"protected": initial}
+    run = {"protected": initial, "tickers": []}
     (tmp_path / "run.json").write_text(json.dumps(run), encoding="utf-8")
-    monkeypatch.setattr(acquire_history, "TICKERS", ())
     monkeypatch.setattr(acquire_history, "protected_hashes", lambda: dict(observed))
     archive = Archive(tmp_path)
 
