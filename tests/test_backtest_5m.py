@@ -87,6 +87,7 @@ def test_rejects_mismatched_cache_identity(runner, replay_files, ticker, contrac
 
 def test_config_defaults_and_validation(runner, tmp_path):
     cfg = runner.load_settings(Path("config/SPY.toml"))
+    assert (cfg.entry2.enabled, cfg.entry2.entry_atr_buffer) == (False, 0.25)
     assert (cfg.entry.entry1_start_time, cfg.entry.entry1_end_time) == (time(9, 30), time(9, 40))
     assert runner.EntrySettings().entry_atr_buffer == 0.25
     assert (cfg.account.starting_balance, cfg.account.risk_pct, cfg.account.cash_cap) == (100000, 1, 1)
@@ -149,12 +150,26 @@ def test_entry2_rejects_invalid_settings(runner, replay_files, value):
         runner.load_settings(config)
 
 
+def seed_entry2_daily_volume(path, prior, volume=101, *, baseline=100):
+    snapshot = json.loads(path.read_bytes())
+    rows = {row["time"]: row for row in snapshot["bars"]}
+    for session in sessions(prior - timedelta(days=40), prior)[-20:]:
+        day = str(session.date)
+        row = rows.setdefault(day, {"time": day, "open": 100, "high": 110, "low": 90, "close": 102})
+        row["volume"] = volume if session.date == prior else baseline
+    for day, row in rows.items():
+        if day > str(prior):
+            row["volume"] = 10
+    snapshot["bars"] = sorted(rows.values(), key=lambda row: row["time"])
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+
+
 def test_runner_entry2_prior_at_publication_boundary(runner, replay_files):
     store, daily, config = replay_files
     wednesday, friday, monday = sessions(date(2025, 11, 26), date(2025, 12, 1))
     with store._connection(write=True) as db:
         db.execute("UPDATE bars SET high=106,close=104,volume=100 WHERE time=?", (friday.open_utc + 3600,))
-        db.execute("UPDATE bars SET high=105,close=104 WHERE time=?", (friday.close_utc - 300,))
+        db.execute("UPDATE bars SET high=110,close=110 WHERE time=?", (friday.close_utc - 300,))
         db.execute("UPDATE bars SET open=104,high=105,low=102,close=103 WHERE time=?", (monday.open_utc,))
     config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
     settings = replace(runner.load_settings(config), trailing_stop=True)
@@ -162,6 +177,9 @@ def test_runner_entry2_prior_at_publication_boundary(runner, replay_files):
     def entry2_case(data):
         return next(case for case in data["scenarios"] if case["id"] == "entry2")
 
+    seed_entry2_daily_volume(daily, friday.date, 100)
+    assert not entry2_case(runner.run(settings, monday.date, monday.date))["events"]
+    seed_entry2_daily_volume(daily, friday.date)
     complete = runner.run(settings, monday.date, monday.date)
     with store._connection(write=True) as db:
         db.execute("UPDATE metadata SET value=? WHERE key='verified_contiguous_start'", (str(monday.date),))
@@ -169,6 +187,7 @@ def test_runner_entry2_prior_at_publication_boundary(runner, replay_files):
     assert entry2_case(complete)["events"][0] == entry2_case(boundary)["events"][0]
     pending = entry2_case(complete)["pending_entry"]
     assert pending["entry_number"] == 2
+    assert pending["trigger"] == 110.0
     assert entry2_case(boundary)["skips"]["atr_unavailable"] == 1
     signal = entry2_case(boundary)["events"][0]
     assert (signal["prior_signal_time"], signal["prior_upper"]) == (friday.open_utc + 3600, 101)
@@ -190,6 +209,21 @@ def test_runner_entry2_prior_at_publication_boundary(runner, replay_files):
     assert case["skips"]["entry2_prior_unqualified"] == 1
 
 
+@pytest.mark.parametrize(("volume", "qualifies"), [(1000000.02, False), (1000000.0200000001, True)])
+def test_runner_entry2_compares_fractional_daily_volume_exactly(runner, replay_files, volume, qualifies):
+    store, daily, config = replay_files
+    friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
+    seed_entry2_daily_volume(daily, friday.date, volume, baseline=1000000.02)
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=106,close=104,volume=100 WHERE time=?", (friday.open_utc + 3600,))
+        db.execute("UPDATE bars SET high=105,close=104 WHERE time=?", (friday.close_utc - 300,))
+        db.execute("UPDATE bars SET open=104,high=105,low=102,close=103 WHERE time=?", (monday.open_utc,))
+    config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
+    settings = replace(runner.load_settings(config), trailing_stop=True)
+    case = next(case for case in runner.run(settings, monday.date, monday.date)["scenarios"] if case["id"] == "entry2")
+    assert (case["pending_entry"] is not None) == qualifies
+
+
 def test_entry2_legacy_stop_buffer_warns_and_is_ignored(runner, replay_files):
     _, _, config = replay_files
     config.write_text(config.read_text() + "[entry2]\nenabled=true\nstop_atr_buffer=0.4\n", encoding="utf-8")
@@ -199,8 +233,9 @@ def test_entry2_legacy_stop_buffer_warns_and_is_ignored(runner, replay_files):
 
 
 def test_runner_entry2_excludes_fractional_volume_at_exact_threshold(runner, replay_files):
-    store, _, config = replay_files
+    store, daily, config = replay_files
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
+    seed_entry2_daily_volume(daily, friday.date)
     with store._connection(write=True) as db:
         db.execute("UPDATE bars SET volume=1 WHERE date=?", (str(friday.date),))
         db.execute("UPDATE bars SET volume=64.32 WHERE time=?", (friday.open_utc + 19 * 300,))

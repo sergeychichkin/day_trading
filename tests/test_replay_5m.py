@@ -247,10 +247,11 @@ def entered_wednesday(replay):
 
 
 def entry2_day(replay, overrides, *, day=date(2025, 11, 26), prior_upper=100.009,
-               upper=None, lower=None, atrs=None, **state):
+               prior_close=101, upper=None, lower=None, atrs=None, **state):
     session, bars = tape(overrides, day)
     prior_day, = sessions(date(2025, 11, 25), date(2025, 11, 25))
-    prior = replay.Entry2Prior(prior_upper, prior_day.open_utc + 3600) if prior_upper is not None else None
+    prior = (replay.Entry2Prior(prior_upper, prior_day.open_utc + 3600, prior_close)
+             if prior_upper is not None else None)
     return replay.replay_day(
         session, bars, atrs or [1.01] * len(bars), upper, 100000,
         replay.EntrySettings(), replay.AccountSettings(), "trailing_stop", session_lower=lower,
@@ -268,8 +269,19 @@ def test_qualify_entry2_prior_window_and_strict_threshold(replay, index, volume,
     _, bars = tape({index: (100, 103, 99, 102), 77: (100, 103, 99, 102)})
     bars[index] = replace(bars[index], volume=volume)
     averages = [sma if offset == index else None for offset in range(len(bars))]
-    result = replay.qualify_entry2_prior(bars, averages, 101, replay.Entry2Settings(enabled=True))
-    assert result == (replay.Entry2Prior(101, bars[index].time) if qualifies else None)
+    result = replay.qualify_entry2_prior(bars, averages, 101, replay.Entry2Settings(enabled=True),
+                                         daily_volume_ratio=1.01)
+    assert result == (replay.Entry2Prior(101, bars[index].time, 102) if qualifies else None)
+
+
+@pytest.mark.parametrize(("ratio", "qualifies"), [(None, False), (0.0, False), (1.0, False), (1.01, True)])
+def test_qualify_entry2_prior_requires_daily_volume_above_sma(replay, ratio, qualifies):
+    _, bars = tape({12: (100, 103, 99, 102), 77: (100, 103, 99, 102)})
+    bars[12] = replace(bars[12], volume=100)
+    averages = [15 if index == 12 else None for index in range(len(bars))]
+    result = replay.qualify_entry2_prior(bars, averages, 101, replay.Entry2Settings(enabled=True),
+                                         daily_volume_ratio=ratio)
+    assert (result is not None) == qualifies
 
 
 @pytest.mark.parametrize(("upper", "close", "qualifies"), [(None, 102, False), (101, 101, False), (101, 102, True)])
@@ -278,7 +290,8 @@ def test_qualify_entry2_prior_requires_final_close_above_valid_upper(replay, upp
     assert bars[-1].time == session.close_utc - 300
     bars[12] = replace(bars[12], volume=100)
     averages = [15 if index == 12 else None for index in range(len(bars))]
-    result = replay.qualify_entry2_prior(bars, averages, upper, replay.Entry2Settings(enabled=True))
+    result = replay.qualify_entry2_prior(bars, averages, upper, replay.Entry2Settings(enabled=True),
+                                         daily_volume_ratio=1.01)
     assert bool(result) == qualifies
 
 
@@ -294,6 +307,17 @@ def test_entry2_first_bear_can_be_opening_candle(replay):
     assert signal.time == order.activation_time
     assert signal.prior_signal_time < session.open_utc
     assert signal.prior_upper == 100.009
+
+
+@pytest.mark.parametrize(("prior_close", "trigger"), [(104, 105.25), (106.001, 106.01)])
+def test_entry2_buy_stop_uses_higher_price_at_bear_close(replay, prior_close, trigger):
+    _, bars = tape()
+    result = entry2_day(replay, {0: (104, 105, 101, 103), 1: (104, 107, 102, 106)},
+                        prior_close=prior_close, atrs=[1.0] * len(bars))
+    submitted, = [event for event in result.events if event.action == "submitted"]
+    filled, = [event for event in result.events if event.action == "filled"]
+    assert (submitted.trigger, submitted.stop) == (trigger, 100.0)
+    assert filled.trigger == trigger
 
 
 @pytest.mark.parametrize("low", [100, 100.009, 100.02])

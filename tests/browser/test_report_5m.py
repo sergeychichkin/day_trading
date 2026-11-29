@@ -4,7 +4,7 @@ from datetime import date
 import pytest
 from playwright.sync_api import expect
 
-from tests.test_backtest_5m import replay_files
+from tests.test_backtest_5m import replay_files, seed_entry2_daily_volume
 
 
 def capture_price(page):
@@ -280,6 +280,7 @@ def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_
 
     store, daily, config = replay_files
     wednesday, friday, monday = sessions(date(2025, 11, 26), date(2025, 12, 1))
+    seed_entry2_daily_volume(daily, wednesday.date)
     snapshot = json.loads(daily.read_bytes())
     next(bar for bar in snapshot["bars"] if bar["time"] == str(wednesday.date))["upper"] = 101.00999
     daily.write_text(json.dumps(snapshot), encoding="utf-8")
@@ -317,9 +318,15 @@ def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_
         expect(page.locator("#trades tbody td:first-child")).to_have_text(entry)
         expect(page.locator("#ending-equity")).to_have_text(f"${cases[case_id]['stats']['ending_equity']:,.2f}")
         expect(page.locator("#selected-equity")).to_contain_text(label)
+    execution = page.locator("#execution")
+    picker.select_option(label="Entry 1")
+    expect(execution).not_to_contain_text("daily volume")
+    expect(execution).not_to_contain_text("previous regular session's close")
     picker.select_option(label="Entry 2")
     expect(page.locator("#parameters")).not_to_contain_text("Entry 1 bull window")
-    expect(page.locator("#execution")).to_contain_text("first eligible bear")
+    expect(execution).to_contain_text("first eligible bear")
+    expect(execution).to_contain_text("daily volume")
+    expect(execution).to_contain_text("previous regular session's close")
     page.locator("#month").select_option("2025-11")
     audit = page.locator("#orders tbody tr").filter(has_text="Prior high-volume bull")
     expect(audit).to_contain_text("Nov 26, 2025, 10:30")

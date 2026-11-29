@@ -1,5 +1,7 @@
 # Five-minute Entry 2 prior-session setup
 
+The [volume and buy-stop update](2026-11-29-five-minute-entry2-volume-and-buy-stop-design.md) supersedes the volume qualification and buy-stop price below.
+
 ## Intent
 
 Replace the current same-session Entry 2 with a setup that carries evidence of a high-volume bull candle and a close above Daily Upper into the next regular trading session. Apply it to the Entry 2 and Combined views using the existing managed-stop replay.

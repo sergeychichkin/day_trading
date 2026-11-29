@@ -1,6 +1,6 @@
 # Five-minute Entry 2: volume filters and buy-stop floor
 
-**Status:** Approved; not implemented.
+**Status:** Implemented.
 
 ## Intent and approach
 

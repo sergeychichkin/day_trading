@@ -36,15 +36,18 @@ class Entry2Settings:
 class Entry2Prior:
     upper: float
     bull_time: int
+    close: float
 
 
 def qualify_entry2_prior(
     bars: Sequence[FiveMinuteBar], volume_averages: Sequence[Decimal | float | None],
-    upper: float | None, settings: Entry2Settings,
+    upper: float | None, settings: Entry2Settings, *, daily_volume_ratio: Fraction | float | None,
 ) -> Entry2Prior | None:
     if len(bars) != len(volume_averages):
         raise ValueError("Volume SMA and five-minute bars must be aligned for Entry 2.")
     if not settings.enabled or not bars or upper is None or bars[-1].close <= upper:
+        return None
+    if daily_volume_ratio is None or not daily_volume_ratio > 1:
         return None
     minimum_ratio = _decimal(settings.min_volume_ratio)
     for bar, average in zip(bars, volume_averages, strict=True):
@@ -53,7 +56,7 @@ def qualify_entry2_prior(
             break
         if (local >= settings.start_time and bar.close > bar.open and average is not None and average > 0
                 and _decimal(bar.volume) > minimum_ratio * _decimal(average)):
-            return Entry2Prior(upper, bar.time)
+            return Entry2Prior(upper, bar.time, bars[-1].close)
     return None
 
 
@@ -242,7 +245,7 @@ def _fill_entry(order, bars, offset, account, events):
 
 
 def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, equity,
-                   account, session, next_bar_open, events):
+                   account, session, next_bar_open, events, *, trigger_floor: float | None = None):
     submitted = bar.time + STEP
 
     def reject(reason, detail, trigger=None, stop=None, shares=None):
@@ -251,7 +254,9 @@ def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, eq
 
     if atr is None or not math.isfinite(atr) or atr < 0:
         return reject("atr_unavailable", "ATR(20) not available at the bear close")
-    trigger = order_price(session_high + rules.entry_atr_buffer * atr, account.tick_size, up=True)
+    buffered_high = session_high + rules.entry_atr_buffer * atr
+    trigger = order_price(buffered_high if trigger_floor is None else max(buffered_high, trigger_floor),
+                          account.tick_size, up=True)
     if number == 1 and stop_level is None:
         return reject("daily_lower_unavailable", "Signal session daily Lower is unavailable", trigger)
     tick = Fraction(str(account.tick_size))
@@ -414,7 +419,8 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         if order is None and entry2_ready:
             entry2_ready = False
             order, entry2_reason = _prepare_entry(2, bars[0].time, bar, atr, session_high, entry2_prior.upper,
-                                                  entry2, equity, account, session, next_bar_open, events)
+                                                  entry2, equity, account, session, next_bar_open, events,
+                                                  trigger_floor=entry2_prior.close)
         if order is None:
             if entry1_done and not entry2_ready:
                 return result()
