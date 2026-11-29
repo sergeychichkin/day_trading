@@ -549,6 +549,13 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         days = [session for session in calendar if session.date <= signal_days[-1].date]
         signal_end = signal_days[-1].date
         daily_stats, opening_stops = _daily_context(daily, signal_end, daily_rules, settings.account.tick_size)
+
+        def entry2_qualification(day, following, bars, averages):
+            stats = daily_stats.get(following.date.isoformat())
+            ratio = stats["volume_sma20_ratio"] if stats and stats["date"] == day else None
+            upper, _, _ = _levels(daily.get(day), bars[0].open)
+            return qualify_entry2_prior(bars, averages, upper, settings.entry2, daily_volume_ratio=ratio)
+
         candidate = None
         before_cache = sessions(first - timedelta(days=14), first - timedelta(days=1))[-2:]
         retained = {}
@@ -583,8 +590,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                             earlier["roles"].append("entry2_prior_volume_seed")
                             earlier["volume_seed_bars"] = len(warmup_bars_for_prior)
                         prior_averages = _volume_averages(prior_bars, prior_warmup)
-                        prior_upper, _, _ = _levels(daily.get(day), prior_bars[0].open)
-                        previous_entry2 = qualify_entry2_prior(prior_bars, prior_averages, prior_upper, settings.entry2)
+                        previous_entry2 = entry2_qualification(day, calendar[0], prior_bars, prior_averages)
                         roles.append("entry2_prior_qualification")
                     elif seed_volume and signal_days[0] == calendar[0]:
                         prior_averages = _volume_averages(prior_bars, deque(maxlen=20))
@@ -627,9 +633,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             volume_averages = _volume_averages(bars, volumes)
             day = session.date.isoformat()
             entry2_prior = previous_entry2
-            if settings.managed_entry2 and session != tail:
-                upper, _, _ = _levels(daily.get(day), bars[0].open)
-                previous_entry2 = qualify_entry2_prior(bars, volume_averages, upper, settings.entry2)
+            if settings.managed_entry2 and following is not None and following != tail:
+                previous_entry2 = entry2_qualification(day, following, bars, volume_averages)
             priors = list(prior_levels)
             if settings.trailing_stop and session != tail:
                 prior_levels.appendleft(_prior_lower(day, daily.get(day, {}), bars[0].open))
