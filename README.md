@@ -105,22 +105,25 @@ reflected in net P&L.
 net P&L from losing trades, after modeled costs. It is calculated separately
 for each exit scenario; `∞` means wins without losses and `—` means no nonzero trades.
 
-## SPY daily viewer
+## Daily viewer for U.S. stocks and ETFs
 
-The separate daily viewer reads the local SPY daily snapshot. To refresh the snapshot from Yahoo Finance and open the viewer, run:
+Refresh a ticker's daily snapshot from Yahoo Finance, then serve it locally:
 
 ```powershell
-.\.venv\Scripts\python.exe -m qqq_viewer.spy_daily
-.\.venv\Scripts\python.exe -m qqq_viewer.server --port 8765
+.\.venv\Scripts\python.exe -m equity_viewer.daily --ticker AAPL
+.\.venv\Scripts\python.exe -m equity_viewer.server --ticker AAPL --port 8765
 ```
 
-Open [the SPY daily viewer](http://127.0.0.1:8765/spy). The Month picker jumps to a month and fits its price range. Drag horizontally to pan into adjacent months. A month with only one cached session initially shows just that session; use **Show adjacent sessions** to restore the surrounding chart. The chart shows the close EMA(20) and two levels fixed at each day's open, based on the previous 10 sessions' average percentage moves from open to high and open to low. Volume and its SMA(20) share the lower area. Indicators carry across months and scheduled market closures, but restart their warmup after a missing scheduled session.
+Open [the daily viewer](http://127.0.0.1:8765/daily). Replace `AAPL` with an ETF such as `IWM` in both commands, or use Yahoo's spelling for U.S. class shares, such as `BRK-B`. The server shows one ticker at a time and does not need internet access. Both commands default to `data/<ticker>_daily.json` with the ticker in lowercase. For a different path, pass `--cache <path>` to both. Existing compatible Yahoo snapshots can be viewed without a refresh; the previous SPY-only commands and `/spy` route still work.
 
-The downloader uses Yahoo Finance daily OHLCV without dividend adjustment, from January 2000 through the last completed US regular session. It prints missing NYSE session dates and writes `data/spy_daily.json`. Rerun the downloader to refresh the snapshot, and reload the page. A refresh that is older than the installed snapshot or omits previously cached days is rejected. The footer distinguishes the last cached bar from the date the exchange calendar was checked through, and warns about missing sessions after the last bar.
+The downloader fetches regular-session daily OHLCV without dividend adjustment, from January 2000 through the last completed U.S. session. It reports missing sessions from the first available bar onward. Older downloads, downloads that drop installed bars, and caches for a different ticker are rejected. Rerun the downloader and reload the page to refresh the viewer.
 
-For a custom snapshot, pass its path to both commands: `qqq_viewer.spy_daily --cache <path>` and `qqq_viewer.server --spy-cache <path>` (each run with `.\.venv\Scripts\python.exe -m`). The viewer reads locally and needs no internet access to display a downloaded snapshot.
+The **Month** picker fits both panes to a month. Pan or zoom either pane to move both; hover either pane to update the legend. For a month with just one cached bar, **Show adjacent sessions** restores the surrounding dates.
 
-**Initial download verification (November 25, 2026):** Yahoo returned 6,765 bars, from January 3, 2000 through November 24, 2026, with no missing NYSE sessions. The live-cache browser smoke check opened both January 2000 and November 2026 and verified the displayed date ranges.
+- The price chart keeps EMA(20), the two prior-10-session daily levels, and the volume and volume SMA(20) plots. It adds a close **EMA(50)**; use `--ema-period` on the server to change it.
+- The legend shows **Volume Ratio** (`volume ÷ volume SMA(20)`), **ATR/Close %** (`100 × Wilder ATR(20) ÷ close`), and **Body/ATR20** (`abs(close − open) ÷ ATR(20)`).
+- The lower pane plots **ATR/Close %** and its **SMA(60)**. Use `--atr-sma-period` on the server to change the average. Both period flags take positive integers and leave the cache untouched.
+- Averages include the displayed session. Indicators carry across months and scheduled closures, but restart after a missing scheduled session. The legend shows `—` before warmup or when a ratio's denominator is zero.
 
 ## Existing data and acquisition
 

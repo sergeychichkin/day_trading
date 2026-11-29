@@ -1,5 +1,7 @@
 # Retained daily viewer and data tools
 
+For new daily chart usage, see [`equity_viewer`](../README.md#daily-viewer-for-us-stocks-and-etfs). The SPY-only entry points below remain available for compatibility.
+
 - `server.py` serves the local SPY daily viewer and `/api/spy/daily` on localhost. It reads `data/spy_daily.json` by default and uses the chart library bundled with `equity_backtest`.
 - `spy_daily.py` refreshes the SPY Yahoo daily snapshot. It keeps the completed NYSE sessions, OHLCV, EMA20 direction and daily levels.
 - `backfill.py`, `store.py`, `sessions.py` and `ws.py` retain QQQ one-minute cache maintenance with the NASDAQ calendar. The data path remains `data/qqq.sqlite3`.

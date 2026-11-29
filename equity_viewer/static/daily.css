@@ -1,0 +1,20 @@
+:root {
+    --extra-ema-color: #facc5e;
+    --atr-color: #55d6bf;
+    --atr-sma-color: #91adff;
+}
+
+#chart { height: max(330px, calc(100dvh - 360px)); }
+#volatility-chart { height: clamp(145px, 22dvh, 260px); }
+.volatility-pane { border-top: 1px solid #273246; }
+.pane-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 20px;
+    padding: 7px 16px 3px;
+    font-size: 12px;
+    font-weight: 600;
+}
+.atr-color { color: var(--atr-color); }
+.atr-sma-color { color: var(--atr-sma-color); }
+.legend .extra-ema dd { color: var(--extra-ema-color); }

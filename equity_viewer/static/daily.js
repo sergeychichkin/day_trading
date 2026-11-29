@@ -1,0 +1,237 @@
+"use strict";
+
+const get = id => document.getElementById(id);
+const monthPicker = get("month");
+const coverage = get("coverage");
+const empty = get("empty");
+const contextButton = get("session-context");
+const green = "#10b981", red = "#ef4444", blue = "#38bdf8";
+const emaColors = {up: green, down: red, neutral: "#aebbd0"};
+const upperColor = "#f0bf7f", lowerColor = "#c6a1fa";
+const cssColor = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const dateFormat = new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC", weekday: "short", year: "numeric", month: "short", day: "numeric",
+});
+const priceFormat = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 4});
+const fixedFormat = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const ratio = value => `${fixedFormat.format(value)}×`;
+const percent = value => `${fixedFormat.format(value)}%`;
+const volatilityOptions = {
+    priceScaleId: "right",
+    priceFormat: {type: "custom", minMove: 0.01, formatter: percent},
+};
+const barByDate = new Map();
+const monthRanges = new Map();
+const missingByMonth = new Map();
+const createdLines = [];
+let history, plottedBars, through, lastDate;
+let trailingMissing = 0;
+let showingContext = false;
+let syncing = false;
+
+function dateKey(time) {
+    return typeof time === "string" ? time : [
+        time.year, String(time.month).padStart(2, "0"), String(time.day).padStart(2, "0"),
+    ].join("-");
+}
+
+function makeChart(id, bottomMargin, timeVisible) {
+    return LightweightCharts.createChart(get(id), {
+        autoSize: true,
+        layout: {background: {color: "#101824"}, textColor: "#aebbd0", fontFamily: "Segoe UI, sans-serif"},
+        grid: {vertLines: {visible: false}, horzLines: {color: "#202b3d"}},
+        rightPriceScale: {borderColor: "#273347", minimumWidth: 92, scaleMargins: {top: 0.07, bottom: bottomMargin}},
+        crosshair: {mode: LightweightCharts.CrosshairMode.Normal},
+        localization: {timeFormatter: time => dateFormat.format(new Date(dateKey(time)))},
+        handleScale: {axisPressedMouseMove: {time: true, price: false}},
+        timeScale: {borderColor: "#273347", lockVisibleTimeRangeOnResize: true, visible: timeVisible},
+    });
+}
+const priceChart = makeChart("chart", 0.27, false);
+const volatilityChart = makeChart("volatility-chart", 0.10, true);
+const quiet = {lastValueVisible: false, priceLineVisible: false};
+const candles = priceChart.addCandlestickSeries({
+    ...quiet,
+    upColor: green, downColor: red, borderUpColor: green, borderDownColor: red,
+    wickUpColor: green, wickDownColor: red,
+});
+const volumeOptions = {priceFormat: {type: "volume"}, priceScaleId: "volume"};
+const lineOptions = {...quiet, lineWidth: 2, crosshairMarkerVisible: false};
+const volume = priceChart.addHistogramSeries({...quiet, ...volumeOptions});
+priceChart.priceScale("volume").applyOptions({scaleMargins: {top: 0.78, bottom: 0.02}});
+// A whitespace-only series gives the lower pane every price timestamp, even before ATR warmup.
+const volatilityDates = volatilityChart.addLineSeries({...lineOptions, ...volatilityOptions});
+
+const legendFields = {
+    open: priceFormat.format, high: priceFormat.format, low: priceFormat.format, close: priceFormat.format,
+    ema_20: priceFormat.format, extra_ema: priceFormat.format, upper: priceFormat.format, lower: priceFormat.format,
+    volume_ratio: ratio, atr_close_pct: percent, body_atr20: ratio,
+};
+function showLegend(bar) {
+    get("legend-time").textContent = bar ? dateFormat.format(new Date(bar.time)) : "—";
+    for (const [field, format] of Object.entries(legendFields)) {
+        get("legend-" + field).textContent = bar?.[field] == null ? "—" : format(bar[field]);
+    }
+    get("legend-ema_20").style.color = emaColors[bar?.ema_direction] ?? "";
+    get("legend-upper").style.color = upperColor;
+    get("legend-lower").style.color = lowerColor;
+}
+
+for (const [source, peer] of [[priceChart, volatilityChart], [volatilityChart, priceChart]]) {
+    source.subscribeCrosshairMove(({time}) => {
+        if (time && empty.hidden) showLegend(barByDate.get(dateKey(time)));
+    });
+    source.timeScale().subscribeVisibleLogicalRangeChange(range => {
+        if (!range || syncing || !empty.hidden) return;
+        const other = peer.timeScale();
+        const current = other.getVisibleLogicalRange();
+        if (current && Math.abs(current.from - range.from) < 0.00001 &&
+                Math.abs(current.to - range.to) < 0.00001) return;
+        syncing = true;
+        try {
+            other.setVisibleLogicalRange(range);
+        } finally {
+            syncing = false;
+        }
+    });
+}
+
+function showEmpty(message) {
+    empty.textContent = message;
+    empty.hidden = !message;
+    get("daily-panes").style.visibility = message ? "hidden" : "";
+    if (message) showLegend();
+}
+
+function showMonth(showContext = false) {
+    const month = monthPicker.value;
+    const range = monthRanges.get(month);
+    const missing = missingByMonth.get(month) || 0;
+    const singleton = range && range.first === range.last;
+    const hasContext = singleton && history.length > 1;
+    showingContext = Boolean(hasContext && showContext);
+    contextButton.hidden = !hasContext;
+    contextButton.textContent = showingContext ? "Show only selected session" : "Show adjacent sessions";
+    coverage.dataset.status = missing || trailingMissing ? "incomplete" : "";
+    if (range) {
+        showEmpty("");
+        syncing = true;
+        try {
+            const charts = [priceChart, volatilityChart];
+            for (const chart of charts) chart.priceScale("right").applyOptions({autoScale: true});
+            if (singleton && !showingContext) {
+                plotBars([range.openingBar]);
+                for (const chart of charts) chart.timeScale().fitContent();
+            } else {
+                plotBars(history);
+                const logicalRange = showingContext ? {
+                    from: Math.max(0, range.first - 2),
+                    to: Math.min(history.length - 1, range.last + 2),
+                } : {from: range.first, to: range.last};
+                for (const chart of charts) chart.timeScale().setVisibleLogicalRange(logicalRange);
+            }
+        } finally {
+            syncing = false;
+        }
+        showLegend(range.openingBar);
+    } else {
+        showEmpty(month ? "No cached bars for this month." : "Select a month.");
+    }
+    const count = range ? range.last - range.first + 1 : 0;
+    coverage.textContent = [
+        month ? `${month}: ${count} / ${count + missing} sessions` : "No month selected",
+        missing ? `${missing} missing` : null,
+        `Last bar ${lastDate}`,
+        `Cache checked through ${through}`,
+        trailingMissing ? `${trailingMissing} missing after last bar` : null,
+    ].filter(Boolean).join(" · ");
+}
+
+function plotLine(chart, bars, field, options, colorFor) {
+    let run = [];
+    function finishRun() {
+        if (!run.length) return;
+        const series = chart.addLineSeries({...lineOptions, ...options});
+        series.setData(run);
+        createdLines.push([chart, series]);
+        run = [];
+    }
+    bars.forEach((bar, index) => {
+        if (bar[field] == null) {
+            finishRun();
+            return;
+        }
+        const point = {time: bar.time, value: bar[field]};
+        const next = bars[index + 1];
+        if (colorFor) point.color = colorFor(next?.[field] == null ? bar : next);
+        run.push(point);
+    });
+    finishRun();
+}
+
+function plotBars(bars) {
+    if (bars === plottedBars) return;
+    plottedBars = bars;
+    for (const [chart, series] of createdLines) chart.removeSeries(series);
+    createdLines.length = 0;
+    candles.setData(bars.map(({time, open, high, low, close}) => ({time, open, high, low, close})));
+    volume.setData(bars.map(bar => ({
+        time: bar.time, value: bar.volume, color: (bar.close >= bar.open ? green : red) + "80",
+    })));
+    plotLine(priceChart, bars, "volume_sma_20", {...volumeOptions, color: blue});
+    plotLine(priceChart, bars, "ema_20", {color: emaColors.neutral}, bar => emaColors[bar.ema_direction]);
+    plotLine(priceChart, bars, "extra_ema", {color: cssColor("--extra-ema-color")});
+    plotLine(priceChart, bars, "upper", {color: upperColor});
+    plotLine(priceChart, bars, "lower", {color: lowerColor});
+    volatilityDates.setData(bars.map(({time}) => ({time})));
+    plotLine(volatilityChart, bars, "atr_close_pct", {...volatilityOptions, color: cssColor("--atr-color")});
+    plotLine(volatilityChart, bars, "atr_close_sma", {...volatilityOptions, color: cssColor("--atr-sma-color")});
+}
+
+async function load() {
+    try {
+        const response = await fetch("/api/daily");
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.error || "The local daily cache could not be read.");
+        const {bars, missing_sessions: missing, through: lastChecked,
+            ticker, settings, cache_override: cacheOverride} = payload;
+        get("ticker").textContent = ticker;
+        document.title = `${ticker} · Daily`;
+        get("extra-ema-label").textContent = `EMA ${settings.ema_period}`;
+        get("atr-sma-label").textContent = `SMA ${settings.atr_sma_period}`;
+        if (!bars.length) {
+            const path = cacheOverride === null ? "" : ` --cache "${cacheOverride.replace(/[`"$]/g, "`$&")}"`;
+            showEmpty(`No ${ticker} history cached. Run: python -m equity_viewer.daily --ticker ${ticker}${path}`);
+            coverage.textContent = "No cached data";
+            return;
+        }
+
+        history = bars;
+        through = lastChecked;
+        lastDate = bars.at(-1).time;
+        trailingMissing = missing.filter(day => day > lastDate).length;
+        bars.forEach((bar, index) => {
+            const month = bar.time.slice(0, 7);
+            barByDate.set(bar.time, bar);
+            const range = monthRanges.get(month);
+            if (range) range.last = index;
+            else monthRanges.set(month, {first: index, last: index, openingBar: bar});
+        });
+        for (const day of missing) {
+            const month = day.slice(0, 7);
+            missingByMonth.set(month, (missingByMonth.get(month) || 0) + 1);
+        }
+        monthPicker.value = lastDate.slice(0, 7);
+        monthPicker.max = through.slice(0, 7);
+        monthPicker.disabled = false;
+        showMonth();
+    } catch (error) {
+        coverage.dataset.status = "error";
+        coverage.textContent = error.message;
+        showEmpty("Daily chart unavailable.");
+    }
+}
+
+monthPicker.addEventListener("change", () => showMonth());
+contextButton.addEventListener("click", () => showMonth(!showingContext));
+load();
