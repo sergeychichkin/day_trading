@@ -330,7 +330,8 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         entry2 = None
     if exit_mode != "trailing_stop" or entry3 is None or not entry3.enabled:
         entry3 = None
-    entry3_ready = entry3 is not None and entry3_prior is not None
+    entry3_ready = (entry3 is not None and entry3_prior is not None
+                    and math.isfinite(entry3_prior.upper) and entry3_prior.upper > 0)
     if entry3 is not None and not entry3_ready:
         entry3_reason = "entry3_prior_unqualified"
     if exit_mode == "next_session_open" and next_open is None and pending_entry is None:

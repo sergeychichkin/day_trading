@@ -437,6 +437,13 @@ def test_entry3_missing_daily_lower_consumes_attempt(replay):
     assert result.events[-1].detail == "Order session Daily Lower is unavailable"
 
 
+@pytest.mark.parametrize("prior_upper", [float("nan"), float("inf"), 0])
+def test_entry3_invalid_prior_upper_prevents_qualification(replay, prior_upper):
+    result = entry3_day(replay, {0: (103, 104, 99, 102)}, lower=99, prior_upper=prior_upper)
+    assert result.events == []
+    assert result.skip_reasons == {3: "entry3_prior_unqualified"}
+
+
 @pytest.mark.parametrize("earlier", [1, 2])
 @pytest.mark.parametrize("valid_stop", [False, True])
 def test_entry3_waits_for_shared_account(replay, earlier, valid_stop):
