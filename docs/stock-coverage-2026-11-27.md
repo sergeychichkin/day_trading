@@ -1,6 +1,8 @@
 # Stock history coverage through November 27, 2026
 
-Yahoo returned daily bars for every eligible trading session and 1,550 earnings dates across the 20 stocks. The interim TWS audit verified all 228 sessions per stock from January 2 through November 27, 2026, with zero missing five-minute slots. TWS is still collecting earlier years. [Interim five-minute audit](../data/stock_history/stocks_2007_to_2026-11-27/progress-2026/symbols.csv)
+See the [combined coverage report](stock-data-coverage-2026-11-30.md) for the latest verified ranges from TWS and Sierra.
+
+The audit covered all 20 stocks. 20 have a published replay range. TWS verified 92,841 sessions and the audit logged 342,529 missing or unusable five-minute slots.
 
 ## Yahoo Finance coverage
 
@@ -33,4 +35,34 @@ Yahoo earnings coverage can omit real events. Tesla reported its second-quarter 
 
 - [Yahoo earnings paging receipts](../data/stock_history/stocks_2007_to_2026-11-27/earnings/coverage.json)
 - [TWS collection log](../data/stock_history/stocks_2007_to_2026-11-27/download-retry.log)
-- [Sierra fallback status](stock-sierra-recovery-2026-11-27.md)
+- [Source and artifact hashes](../data/stock_history/stocks_2007_to_2026-11-27/manifest.json)
+- [All sessions](../data/stock_history/stocks_2007_to_2026-11-27/audit/sessions.csv)
+- [Every missing five-minute slot](../data/stock_history/stocks_2007_to_2026-11-27/audit/missing_5m_bars.csv)
+- [Anomalies](../data/stock_history/stocks_2007_to_2026-11-27/audit/anomalies.csv)
+- [All verified blocks](../data/stock_history/stocks_2007_to_2026-11-27/audit/verified_blocks.csv)
+- [Sierra recovery and combined replay ranges](stock-sierra-recovery-2026-11-27.md)
+
+## TWS replay ranges
+
+| Stock | Verified | Eligible | Missing or unusable slots | Verified blocks | Replay range |
+| --- | ---: | ---: | ---: | ---: | --- |
+| QCOM | 5,003 | 5,008 | 83 | 6 | [2019-09-16 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/QCOM/config.toml) |
+| GOOGL | 5,007 | 5,008 | 1 | 2 | [2009-09-29 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/GOOGL/config.toml) |
+| MSFT | 5,006 | 5,008 | 17 | 3 | [2017-01-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/MSFT/config.toml) |
+| ORCL | 5,007 | 5,008 | 1 | 2 | [2009-09-29 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/ORCL/config.toml) |
+| INTC | 5,007 | 5,008 | 1 | 2 | [2009-09-29 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/INTC/config.toml) |
+| CSCO | 5,006 | 5,008 | 17 | 3 | [2017-01-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/CSCO/config.toml) |
+| AMZN | 5,007 | 5,008 | 1 | 2 | [2009-09-29 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/AMZN/config.toml) |
+| AAPL | 5,007 | 5,008 | 1 | 2 | [2009-09-29 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/AAPL/config.toml) |
+| NVDA | 5,006 | 5,008 | 17 | 3 | [2017-01-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/NVDA/config.toml) |
+| TSLA | 4,128 | 4,130 | 40 | 2 | [2017-01-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/TSLA/config.toml) |
+| META | 3,651 | 3,653 | 40 | 2 | [2017-01-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/META/config.toml) |
+| AVGO | 2,721 | 4,355 | 126,912 | 2 | [2018-04-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/AVGO/config.toml) |
+| AMD | 2,994 | 5,008 | 156,408 | 1 | [2015-01-02 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/AMD/config.toml) |
+| MU | 4,253 | 5,008 | 58,540 | 2 | [2017-01-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/MU/config.toml) |
+| NFLX | 5,005 | 5,008 | 18 | 4 | [2017-01-06 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/NFLX/config.toml) |
+| JPM | 5,007 | 5,008 | 78 | 2 | [2007-02-09 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/JPM/config.toml) |
+| WMT | 5,006 | 5,008 | 99 | 3 | [2009-07-28 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/WMT/config.toml) |
+| JNJ | 5,007 | 5,008 | 78 | 2 | [2007-02-09 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/JNJ/config.toml) |
+| XOM | 5,006 | 5,008 | 99 | 3 | [2009-07-28 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/XOM/config.toml) |
+| PG | 5,007 | 5,008 | 78 | 2 | [2007-07-03 to 2026-11-27](../data/stock_history/stocks_2007_to_2026-11-27/replay/PG/config.toml) |

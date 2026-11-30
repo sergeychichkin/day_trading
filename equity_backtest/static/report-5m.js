@@ -448,7 +448,7 @@ function drawDailyTrade(trade, exit) {
     const after = following.filter(day => dailyBarDates?.has(day)).length;
     const adjustments = (trade.stop_adjustments ?? []).filter(item => item.effective_time <= (trade.exit_time ?? trade.mark_time))
         .sort((a, b) => a.effective_time - b.effective_time);
-    const fills = [{date: first, price: trade.entry_price, side: "entry", selected: !exit}];
+    const fills = [{date: first, price: trade.entry_price, side: "entry", selected: !exit, label: entryLabel(trade)}];
     if (trade.exit_date) fills.push({date: last, price: trade.exit_price, side: "exit", selected: exit});
     const stops = [];
     let stop = trade.initial_stop;

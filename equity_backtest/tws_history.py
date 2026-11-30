@@ -38,12 +38,13 @@ class EquityHistory(TwsHistory):
         con_id, exchange = matches.pop()
         return {"ticker": ticker, "con_id": con_id, "primary_exchange": exchange, "routing": "SMART", "currency": "USD"}
 
-    def fetch(self, identity, window, duration):
+    def fetch(self, identity, window, duration, *, end_utc=None, use_rth=True):
         begin, last = window[0], window[-1]
-        end = datetime.fromtimestamp(last.close_utc, timezone.utc).strftime("%Y%m%d-%H:%M:%S")
+        end = datetime.fromtimestamp(last.close_utc if end_utc is None else end_utc,
+                                     timezone.utc).strftime("%Y%m%d-%H:%M:%S")
         response = {"start": str(begin.date), "end": str(last.date), "request_end_utc": end, "duration": duration,
                     "contract": identity, "rows": [],
-                    "params": ["5 mins", "TRADES", 1, 2, False]}
+                    "params": ["5 mins", "TRADES", int(use_rth), 2, False]}
         api, wrapper = self._ib.client, self._ib.wrapper
         if not api.isReady():
             return {**response, "status": "disconnected", "detail": "TWS API is disconnected."}
@@ -53,7 +54,7 @@ class EquityHistory(TwsHistory):
         if self.wait_for_slot is not None:
             self.wait_for_slot()
         self._next_request_at = monotonic() + self.min_interval
-        contract = Stock(identity["ticker"], "SMART", "USD", conId=identity["con_id"],
+        contract = Stock(identity["ticker"], identity["routing"], "USD", conId=identity["con_id"],
                          primaryExchange=identity["primary_exchange"])
         request_id = api.getReqId()
         bars = []
@@ -67,8 +68,9 @@ class EquityHistory(TwsHistory):
         self._ib.errorEvent += notice
         try:
             response["requested_at"] = datetime.now(timezone.utc).isoformat()
-            api.reqHistoricalData(request_id, contract, end, duration, "5 mins", "TRADES", 1, 2, False, [])
-            timeout = {"1 D": self.timeout_seconds, "1 M": 120, "12 M": 240}.get(duration, 600)
+            api.reqHistoricalData(request_id, contract, end, duration, "5 mins", "TRADES", int(use_rth), 2, False, [])
+            timeout = (self.timeout_seconds if duration.endswith(" S") else
+                       {"1 D": self.timeout_seconds, "1 M": 120, "12 M": 240}.get(duration, 600))
             self._await(future, timeout)
             response["status"] = "complete" if bars else "empty"
         except TimeoutError:

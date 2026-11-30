@@ -277,6 +277,8 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             const line = priceChart.addLineSeries({...lineOptions, color: fill.side === "entry" ? green : red,
                 lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: fill.selected ? 6 : 4});
             line.setData([{time: fill.date, value: fill.price}]);
+            if (fill.label) line.setMarkers([{time: fill.date, position: "aboveBar", shape: "circle",
+                size: 0, color: line.options().color, text: fill.label}]);
             tradeLines.push([priceChart, line]);
         }
     }

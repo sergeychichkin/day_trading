@@ -530,6 +530,7 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
         {"source": 3, "effective_time": raise_day.open_utc + 300, "old_stop": 98, "new_stop": 99},
         {"source": 4, "effective_time": raise_day.open_utc + 600, "old_stop": 99, "new_stop": 100},
     ])
+    trade["entry_number"] = 4 if short_cache else 1
     scenario["trades"] = [trade]
     alternate = data["scenarios"][1]
     alternate["trades"] = [{**trade, "exit_time": trade["exit_time"] + 300}]
@@ -567,6 +568,10 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     expect(daily_details).to_contain_text("09:40")
     expect(daily_details).to_contain_text("40 of 40 after" if not short_cache else "missing")
     expect(daily_details).to_contain_text("Exit (selected)")
+    assert page.evaluate("""() => [...dailyTradeSeries].flatMap(line => line.markers())
+        .map(({time, text, position}) => ({time, text, position}))""") == [
+        {"time": trade["date"], "text": f"Entry {trade['entry_number']}", "position": "aboveBar"}
+    ]
     if short_cache:
         expect(daily_details.locator("li").filter(has_text="Exit (selected)")).to_contain_text("Daily candle missing")
     else:
@@ -590,6 +595,7 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     assert page.evaluate("dailyDecodes") == 1
     page.locator("#scenario").select_option(alternate["id"])
     expect(daily_details).to_be_hidden()
+    assert page.evaluate("[...dailyTradeSeries].flatMap(line => line.markers())") == []
 
 
 def test_report_handles_no_trades(page, replay_files, tmp_path):
