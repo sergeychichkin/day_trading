@@ -10,6 +10,8 @@ const dayTick = new Intl.DateTimeFormat("en-US", {...ny, month: "short", day: "n
 const clockTick = new Intl.DateTimeFormat("en-US", {...ny, hour: "2-digit", minute: "2-digit", hourCycle: "h23"});
 const timestamp = time => stamp.format(time * 1000);
 const clockTime = time => clockTick.format(time * 1000);
+const sessionDateFormat = new Intl.DateTimeFormat("sv-SE", {...ny, year: "numeric", month: "2-digit", day: "2-digit"});
+const sessionDate = time => sessionDateFormat.format(time * 1000);
 const usd = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
 const px = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 4});
 const referencePrice = new Intl.NumberFormat("en-US", {minimumFractionDigits: 2, maximumFractionDigits: 20});
@@ -102,6 +104,12 @@ const tradeSessionsAfter = data.trade_chart_sessions_after ?? 20;
 const compareEntries = data.scenarios.some(item => ["entry2", "entry3", "entry4"].includes(item.id));
 const reportCases = compareEntries ? data.scenarios.filter(item => item.exit_mode === "trailing_stop") : data.scenarios;
 let active = compareEntries ? reportCases.find(item => item.id === "trailing_stop") : reportCases[0];
+let dailyMode = false;
+let dailySnapshot;
+let dailyChart;
+let dailyBarDates;
+let selectedTrade = null;
+const emptyTradeOverlay = {fills: [], stops: []};
 
 intraday.subscribeClick(({hoveredObjectId}) => {
     const marker = tradeMarkers.get(hoveredObjectId);
@@ -195,6 +203,8 @@ function drawEvents(month, lastMonth) {
                 timestamp(event.time), event.action, detail, price(event.trigger), price(event.stop), event.shares ?? "—",
             ]);
             row.insertCell().append(button("Show event", () => {
+                selectedTrade = null;
+                switchTimeframe(false, false);
                 jump(intradayAdjustment && trigger ? trigger.session.date : event.date, chartTime,
                     `Order event · ${timestamp(event.time)} · ${detail}`);
             }));
@@ -391,8 +401,13 @@ function jump(day, time, description, tradeWindow, entryDay) {
     chartSection.scrollIntoView({block: "start"});
 }
 
-function jumpTrade(trade, exit) {
-    const day = exit ? trade.exit_date : trade.date;
+function jumpIntradayTrade(trade, exit) {
+    const entryDay = trade.date ?? trade.entry_date;
+    if (trade.exit_time == null) {
+        jump(entryDay, trade.entry_time, `Open entry · ${entryLabel(trade)} · ${timestamp(trade.entry_time)}`);
+        return;
+    }
+    const day = exit ? trade.exit_date : entryDay;
     const time = exit ? trade.exit_time : trade.entry_time;
     const index = tradeChartSessions.findIndex(session => session.date === day);
     const before = Math.min(Math.max(index, 0), tradeSessionsBefore);
@@ -403,7 +418,125 @@ function jumpTrade(trade, exit) {
         : "";
     jump(day, time, `${exit ? "Exit" : "Entry"}: ${timestamp(time)} · ${exitName(trade)}`
         + ` · ${entryLabel(trade)}` + (trade.ambiguous ? " · Ambiguous path: simulated entry then stop" : "")
-        + shortfall, window, trade.date);
+        + shortfall, window, entryDay);
+}
+
+function initializeDailyChart() {
+    if (dailySnapshot !== undefined) return;
+    dailySnapshot = JSON.parse(get("report-daily-data").textContent);
+    const host = get("daily-chart-host");
+    if (!dailySnapshot?.bars?.length) {
+        const notice = get("daily-availability");
+        notice.hidden = false;
+        notice.textContent = "No daily candles available in the report's cache.";
+        return;
+    }
+    dailyBarDates = new Set(dailySnapshot.bars.map(bar => bar.time));
+    host.append(get("report-daily-widget").content.cloneNode(true));
+    host.hidden = false;
+    dailyChart = createDailyChart(host, dailySnapshot, {prefix: "daily-", initialMonth: false});
+}
+
+function drawDailyTrade(trade, exit) {
+    const first = trade.date ?? trade.entry_date;
+    const last = trade.exit_date ?? sessionDate(trade.mark_time);
+    const focus = exit ? last : first;
+    const dates = dailySnapshot?.session_dates ?? [];
+    const preceding = dates.filter(day => day < first).slice(-20);
+    const following = trade.exit_date ? dates.filter(day => day > last).slice(0, 40) : [];
+    const before = preceding.filter(day => dailyBarDates?.has(day)).length;
+    const after = following.filter(day => dailyBarDates?.has(day)).length;
+    const adjustments = (trade.stop_adjustments ?? []).filter(item => item.effective_time <= (trade.exit_time ?? trade.mark_time))
+        .sort((a, b) => a.effective_time - b.effective_time);
+    const fills = [{date: first, price: trade.entry_price, side: "entry", selected: !exit}];
+    if (trade.exit_date) fills.push({date: last, price: trade.exit_price, side: "exit", selected: exit});
+    const stops = [];
+    let stop = trade.initial_stop;
+    let next = 0;
+    let missing = 0;
+    for (const day of dates) {
+        if (day < first || day > last) continue;
+        while (next < adjustments.length && sessionDate(adjustments[next].effective_time) <= day) {
+            stop = adjustments[next++].new_stop;
+        }
+        if (dailyBarDates?.has(day)) stops.push({date: day, stop});
+        else missing++;
+    }
+    if (dailyChart) {
+        dailyChart.setTradeOverlay({fills, stops});
+        dailyChart.showRange(preceding[0] ?? first, following.at(-1) ?? last, focus);
+    }
+    const details = get("daily-trade-details");
+    details.hidden = false;
+    details.replaceChildren();
+    const summary = document.createElement("p");
+    summary.textContent = `${entryLabel(trade)} · Daily coverage: ${before} of 20 prior sessions`
+        + (trade.exit_date ? `, ${after} of 40 after exit` : " · Open position")
+        + (missing ? ` · ${missing} missing during the holding period` : "");
+    details.append(summary);
+    const ledger = document.createElement("ul");
+    function addDetail(text) {
+        const item = document.createElement("li");
+        item.textContent = text;
+        ledger.append(item);
+    }
+    for (const fill of fills) {
+        const isExit = fill.side === "exit";
+        const time = isExit ? trade.exit_time : trade.entry_time;
+        const label = isExit ? "Exit" : "Entry";
+        addDetail(`${label}${fill.selected ? " (selected)" : ""} · ${timestamp(time)} ET · ${price(fill.price)}`
+            + (dailyBarDates?.has(fill.date) ? "" : " · Daily candle missing"));
+        ledger.lastElementChild.append(" ", button(`Show ${fill.side} on 5 min`, () => {
+            selectedTrade = {trade, exit: isExit};
+            switchTimeframe(false);
+        }));
+    }
+    if (!trade.exit_date) addDetail(`Report mark · ${timestamp(trade.mark_time)} ET · ${price(trade.mark_price)}`);
+    addDetail(`Initial protective stop · ${price(trade.initial_stop)}`);
+    for (const item of adjustments) {
+        addDetail(`${stopName(item.source ?? 3)} stop effective · ${timestamp(item.effective_time)} ET · `
+            + `${price(item.old_stop)} → ${price(item.new_stop)}`);
+    }
+    details.append(ledger);
+}
+
+function drawDailySelection(focus = dailyChart?.getDate()) {
+    if (selectedTrade) {
+        drawDailyTrade(selectedTrade.trade, selectedTrade.exit);
+        return;
+    }
+    get("daily-trade-details").hidden = true;
+    if (!dailyChart) return;
+    focus ??= scopedBars.get(legendTime)?.session.date ?? `${get("month").value}-01`;
+    dailyChart.setTradeOverlay(emptyTradeOverlay);
+    dailyChart.showMonth(focus.slice(0, 7), focus);
+}
+
+function switchTimeframe(toDaily, navigate = true) {
+    if (dailyMode === toDaily) return;
+    dailyMode = toDaily;
+    get("intraday-view").hidden = toDaily;
+    get("daily-view").hidden = !toDaily;
+    get("selected-trade").hidden = toDaily;
+    get("show-one-day").setAttribute("aria-pressed", String(toDaily));
+    get("show-five-minute").setAttribute("aria-pressed", String(!toDaily));
+    if (toDaily) {
+        initializeDailyChart();
+        drawDailySelection(scopedBars.get(legendTime)?.session.date ?? `${get("month").value}-01`);
+    } else if (navigate && selectedTrade) {
+        jumpIntradayTrade(selectedTrade.trade, selectedTrade.exit);
+    }
+}
+
+function jumpTrade(trade, exit) {
+    selectedTrade = {trade, exit};
+    if (!dailyMode) {
+        jumpIntradayTrade(trade, exit);
+        return;
+    }
+    drawDailyTrade(trade, exit);
+    get("trade-chart").focus({preventScroll: true});
+    get("trade-chart").scrollIntoView({block: "start"});
 }
 
 function button(label, click) {
@@ -489,12 +622,18 @@ function drawOpenPosition() {
     const details = document.createElement("p");
     details.textContent = `Open position · ${entryLabel(position)} · ${position.entry_date} ${clockTime(position.entry_time)} · ${count.format(position.shares)} shares`
         + ` at ${price(position.entry_price)} · Active stop ${price(position.active_stop)} (${stopName(position.active_stop_source)})${queuedStop} · ${mark}`;
-    summary.append(details, button("Show open entry", () =>
-        jump(position.entry_date, position.entry_time, `Open entry · ${entryLabel(position)} · ${timestamp(position.entry_time)}`)));
+    summary.append(details, button("Show open entry", () => jumpTrade(position, false)));
 }
 
 function drawScenario() {
     active = reportCases.find(item => item.id === get("scenario").value) ?? reportCases[0];
+    if (selectedTrade) {
+        const old = selectedTrade.trade;
+        const replacement = [...active.trades, active.open_position].find(trade => trade
+            && entryNumber(trade) === entryNumber(old) && trade.entry_time === old.entry_time
+            && (trade.exit_time ?? null) === (old.exit_time ?? null));
+        selectedTrade = replacement ? {trade: replacement, exit: selectedTrade.exit} : null;
+    }
     const entry1Active = active.entry_numbers?.includes(1) ?? true;
     const entry2Active = active.entry_numbers?.includes(2);
     const entry3Active = active.entry_numbers?.includes(3);
@@ -505,25 +644,38 @@ function drawScenario() {
     const secondWindow = entry2Active ? ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
         + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×` : "";
     const entry3Start = entry3?.start_time ?? "09:30";
+    const entry4Start = entry4?.start_time ?? entry3Start;
+    const entry3Buffer = entry3?.entry_atr_buffer;
+    const entry4Buffer = entry4?.entry_atr_buffer ?? entry3Buffer;
     const entry3Parameters = entry3Active ? ` · Entry 3 from ${entry3Start} ET · Daily EMA(${entry3.ema_period}) · ATR/Close ÷ SMA(${entry3.atr_sma_period}) < 1×` : "";
-    const entry4Parameters = entry4Active ? ` · Entry 4 from ${entry3Start} ET · Daily EMA(${entry4.fast_ema_period}) > EMA(${entry4.slow_ema_period})` : "";
+    const entry4Parameters = entry4Active ? ` · Entry 4 from ${entry4Start} ET · Daily EMA(${entry4.fast_ema_period}) > EMA(${entry4.slow_ema_period})` : "";
     const entry3Execution = entry3Active
         ? `Entry 3 requires the prior daily EMA(${entry3.ema_period}) to turn red to green and daily ATR(20)/Close to be strictly below its SMA(${entry3.atr_sma_period}), including that session. ` : "";
     const entry4Execution = entry4Active
         ? `Entry 4 requires the prior daily fast EMA(${entry4.fast_ema_period}) to turn red to green and finish strictly above the slow EMA(${entry4.slow_ema_period}). ` : "";
+    const distinctEmaOrderSettings = entry3Active && entry4Active && (entry3Start !== entry4Start || entry3Buffer !== entry4Buffer);
+    const emaOrderTiming = distinctEmaOrderSettings
+        ? `Entry 3 uses the first eligible bear starting at or after ${entry3Start} ET and a ${entry3Buffer} × ATR buffer. `
+            + `Entry 4 uses the first eligible bear starting at or after ${entry4Start} ET and a ${entry4Buffer} × ATR buffer. Each can submit once per session. `
+        : `The first eligible bearish candle starting at or after ${entry4Active ? entry4Start : entry3Start} ET can submit once. `
+            + `The buffer is ${entry4Active ? entry4Buffer : entry3Buffer} × the bear candle's five-minute ATR(20). `;
     const emaOrderExecution = emaEntryActive
-        ? `The first eligible bearish candle starting at or after ${entry3Start} ET can submit once. `
+        ? emaOrderTiming
             + "The buy stop uses the highest of today's regular-session high through that candle plus the buffer, the prior session's daily high plus the same buffer, and the prior session's Daily Upper. "
-            + `The buffer is ${entry3.entry_atr_buffer} × the bear candle's five-minute ATR(20). Round the chosen price up to the tick. `
+            + (distinctEmaOrderSettings ? "Each buffer uses the bear candle's five-minute ATR(20). " : "")
+            + "Round the chosen price up to the tick. "
             + "The initial stop uses the lower of the order session's Daily Lower and the prior Daily Upper, rounded down to the tick. "
             + "Both levels must be available. The stop and share count are fixed at submission. "
             + "Enabled Exits 4 and 5 can raise the stop after entry. " : "";
     const tieRule = active.entry_numbers?.length > 1
         ? "If entries qualify on the same bear candle, the first valid submission in entry-number order wins. " : "";
-    const emaEntryLabel = entry3Active && entry4Active ? "Entries 3 and 4" : entry4Active ? "Entry 4" : "Entry 3";
-    const expiry = emaEntryActive && entry3.next_day_entry === false
-        ? `${emaEntryLabel} orders expire at the regular-session close. `
-            + (entry1Active || entry2Active ? "Other working orders expire at 09:35 ET the next NYSE session. " : "")
+    const entry3SameDay = entry3Active && entry3?.next_day_entry === false;
+    const entry4SameDay = entry4Active && (entry4?.next_day_entry ?? entry3?.next_day_entry) === false;
+    const sameDayLabel = entry3SameDay && entry4SameDay ? "Entries 3 and 4" : entry4SameDay ? "Entry 4" : "Entry 3";
+    const overnight = entry1Active || entry2Active || (entry3Active && !entry3SameDay) || (entry4Active && !entry4SameDay);
+    const expiry = entry3SameDay || entry4SameDay
+        ? `${sameDayLabel} orders expire at the regular-session close. `
+            + (overnight ? "Other working orders expire at 09:35 ET the next NYSE session. " : "")
         : "Orders expire at 09:35 ET the next NYSE session. ";
     const exit3Scope = emaEntryActive && exit3Summary && (entry1Active || entry2Active)
         ? ` Exit 3 applies to ${entry2Active ? "Entries 1 and 2" : "Entry 1"}.` : "";
@@ -576,6 +728,8 @@ function drawScenario() {
     const months = Object.keys(data.months).filter(month => scenarioSessions(month).length);
     picker.replaceChildren(...months.map(month => new Option(month, month)));
     drawMonth(months.includes(previous) ? previous : data.coverage.end.slice(0, 7));
+    if (dailyMode) drawDailySelection();
+    else if (selectedTrade) jumpIntradayTrade(selectedTrade.trade, selectedTrade.exit);
 }
 
 if (compareEntries) {
@@ -620,5 +774,10 @@ const dailyExitSummary = data.settings.exit4 || data.settings.exit5
 get("provenance").textContent = JSON.stringify({settings: data.settings, fingerprints: data.fingerprints, coverage: c}, null, 2);
 benchmark.setData(data.benchmark);
 get("scenario").addEventListener("change", drawScenario);
-get("month").addEventListener("change", () => drawMonth(get("month").value));
+get("month").addEventListener("change", () => {
+    selectedTrade = null;
+    drawMonth(get("month").value);
+});
+get("show-five-minute").addEventListener("click", () => switchTimeframe(false));
+get("show-one-day").addEventListener("click", () => switchTimeframe(true));
 drawScenario();

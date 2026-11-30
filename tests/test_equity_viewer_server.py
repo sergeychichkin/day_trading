@@ -75,6 +75,37 @@ def test_flat_zero_denominators():
     assert bar["body_atr20"] is None and bar["volume_ratio"] is None
 
 
+@pytest.mark.parametrize(("close", "expected"), [
+    (101.99, (104, 96)), (98.01, (104, 96)),
+    (101.9899, (102, 98)), (98.0101, (102, 98)),
+])
+def test_rid_strict_cent_boundaries(close, expected):
+    from equity_viewer.indicators import enrich
+
+    snapshot = series(count=2)
+    snapshot["bars"][1].update(high=104, low=96, close=close)
+    last = enrich(snapshot)["bars"][-1]
+    assert (last["rid_up"], last["rid_down"]) == expected
+    assert "rid_up" not in snapshot["bars"][1]
+
+
+def test_rid_resets_after_25_sessions_and_after_a_gap():
+    from equity_viewer.indicators import enrich
+
+    snapshot = series(count=27)
+    snapshot["bars"][25].update(high=104, low=96)
+    bars = enrich(snapshot)["bars"]
+    assert all((bar["rid_up"], bar["rid_down"]) == (102, 98) for bar in bars[:25])
+    assert all((bar["rid_up"], bar["rid_down"]) == (104, 96) for bar in bars[25:])
+
+    gap_snapshot = series(count=3)
+    missing = gap_snapshot["bars"].pop(1)
+    gap_snapshot["missing_sessions"] = [missing["time"]]
+    gap_snapshot["bars"][-1].update(high=104, low=96)
+    last = enrich(gap_snapshot)["bars"][-1]
+    assert (last["rid_up"], last["rid_down"]) == (104, 96)
+
+
 def test_api_serves_custom_settings_read_only(tmp_path):
     from equity_viewer.server import make_server
 

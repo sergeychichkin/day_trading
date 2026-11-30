@@ -16,6 +16,19 @@ def capture_price(page):
                     ...library,
                     createChart(element, options) {
                         const chart = library.createChart(element, options);
+                        window.reportCharts ??= {};
+                        window.reportCharts[element.id] = chart;
+                        if (element.id === 'daily-chart') {
+                            window.dailyTradeSeries = new Set();
+                            const add = chart.addLineSeries.bind(chart);
+                            const remove = chart.removeSeries.bind(chart);
+                            chart.addLineSeries = options => {
+                                const series = add(options);
+                                window.dailyTradeSeries.add(series);
+                                return series;
+                            };
+                            chart.removeSeries = series => { window.dailyTradeSeries.delete(series); remove(series); };
+                        }
                         if (element.id !== 'price') return chart;
                         window.spyPriceChart = chart;
                         window.spyPriceLines = [];
@@ -412,8 +425,9 @@ def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_p
     with store._connection(write=True) as db:
         db.execute("UPDATE bars SET close=103 WHERE time=?", (monday.open_utc,))
         db.execute("UPDATE bars SET high=112 WHERE time=?", (monday.open_utc + 1200,))
+    overrides = 'start_time="09:35"\nentry_atr_buffer=0.75\nnext_day_entry=true\n' if entry3_enabled else ""
     config.write_text(config.read_text() + f"[entry3]\nenabled={str(entry3_enabled).lower()}\nnext_day_entry=false\n"
-                      "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n", encoding="utf-8")
+                      "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n" + overrides, encoding="utf-8")
     data = run(replace(load_settings(config), exit4=True, exit5=True, trailing_stop=True), monday.date, monday.date)
     entry4 = next(case for case in data["scenarios"] if case["id"] == "entry4")
     assert [trade["entry_number"] for trade in entry4["trades"]] == [4]
@@ -427,14 +441,22 @@ def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_p
     expect(picker.locator("option")).to_have_text(names)
     expect(picker.locator("option:checked")).to_have_text("Combined")
     expect(page.locator("#execution")).to_contain_text("Exit 3 applies to Entry 1")
+    if entry3_enabled:
+        expect(page.locator("#execution")).to_contain_text("Entry 3 orders expire at the regular-session close")
+        expect(page.locator("#execution")).to_contain_text("Entry 4 uses the first eligible bear starting at or after 09:35 ET")
     picker.select_option(label="Entry 4")
     expect(page.locator("#trades tbody td:first-child")).to_have_text("4")
     expect(page.locator("#ending-equity")).to_have_text(f"${entry4['stats']['ending_equity']:,.2f}")
     rules = page.locator("#execution")
     expect(rules).to_contain_text("fast EMA(2) to turn red to green")
     expect(rules).to_contain_text("strictly above the slow EMA(3)")
-    expect(rules).to_contain_text("starting at or after 09:30 ET")
-    expect(rules).to_contain_text("Entry 4 orders expire at the regular-session close")
+    if entry3_enabled:
+        expect(rules).to_contain_text("starting at or after 09:35 ET")
+        expect(rules).to_contain_text("0.75 ×")
+        expect(rules).to_contain_text("Orders expire at 09:35 ET the next NYSE session")
+    else:
+        expect(rules).to_contain_text("starting at or after 09:30 ET")
+        expect(rules).to_contain_text("Entry 4 orders expire at the regular-session close")
     expect(rules).to_contain_text("Exits 4 and 5")
     expect(rules).not_to_contain_text("Exit 3")
     expect(rules).not_to_contain_text("ATR(20)/Close")
@@ -488,6 +510,88 @@ def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files,
     expect(page.locator("#selected-trade")).to_contain_text("1 of 2 prior, 20 of 20 following sessions")
 
 
+@pytest.mark.parametrize("short_cache", [False, True])
+def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_files, tmp_path, short_cache):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.history_5m import sessions
+    from equity_backtest.report_5m import write_report
+    from equity_viewer.report_data import daily_report_snapshot
+    from tests.test_equity_viewer_server import series
+
+    _, _, config = replay_files
+    data = run(load_settings(config), date(2025, 11, 26), date(2025, 12, 1))
+    scenario = data["scenarios"][0]
+    trade = scenario["trades"][0]
+    entry, = sessions(date(2025, 9, 12), date(2025, 9, 12))
+    exit_day = date.fromisoformat(trade["exit_date"])
+    exit_session, = sessions(exit_day, exit_day)
+    raise_day, = sessions(date(2025, 10, 8), date(2025, 10, 8))
+    trade.update(date=str(entry.date), entry_time=entry.open_utc + 600, holding_days=50, stop_adjustments=[
+        {"source": 3, "effective_time": raise_day.open_utc + 300, "old_stop": 98, "new_stop": 99},
+        {"source": 4, "effective_time": raise_day.open_utc + 600, "old_stop": 99, "new_stop": 100},
+    ])
+    scenario["trades"] = [trade]
+    alternate = data["scenarios"][1]
+    alternate["trades"] = [{**trade, "exit_time": trade["exit_time"] + 300}]
+    raw = series(count=160)
+    if short_cache:
+        raw["bars"] = [bar for bar in raw["bars"] if bar["time"] != str(exit_day) and bar["time"] <= "2025-12-09"]
+        raw["through"] = raw["bars"][-1]["time"]
+    data["daily_chart"] = daily_report_snapshot({bar["time"]: bar for bar in raw["bars"]}, raw["through"],
+                                               entry.date, exit_day, ema_period=35, atr_sma_period=20)
+    expected_before = [day for day in data["daily_chart"]["session_dates"] if day < trade["date"]][-20:]
+    expected_after = [day for day in data["daily_chart"]["session_dates"] if day > str(exit_day)][:40]
+    last = raw["through"] if short_cache else expected_after[-1]
+    output = tmp_path / "daily-trade.html"
+    write_report(output, data)
+    capture_price(page)
+    page.add_init_script("""window.dailyDecodes = 0;
+        const parseReportJson = JSON.parse;
+        JSON.parse = (value, ...args) => {
+            if (typeof value === 'string' && value.includes('"session_dates"')) window.dailyDecodes++;
+            return parseReportJson(value, ...args);
+        };""")
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    assert page.evaluate("dailyDecodes === 0 && !reportCharts['daily-chart']")
+    page.get_by_role("button", name="Show exit", exact=True).click()
+    page.get_by_role("button", name="1 day", exact=True).click()
+    page.wait_for_function("""([from, to]) => ['daily-chart', 'daily-volatility-chart'].every(id => {
+        const range = reportCharts[id]?.timeScale().getVisibleRange();
+        return range?.from === from && range?.to === to;
+    })""", arg=[expected_before[0], last])
+    assert page.evaluate("dailyDecodes") == 1
+    daily_details = page.locator("#daily-trade-details")
+    expect(daily_details).to_contain_text("16:00")
+    expect(daily_details).to_contain_text("09:35")
+    expect(daily_details).to_contain_text("09:40")
+    expect(daily_details).to_contain_text("40 of 40 after" if not short_cache else "missing")
+    expect(daily_details).to_contain_text("Exit (selected)")
+    if short_cache:
+        expect(daily_details.locator("li").filter(has_text="Exit (selected)")).to_contain_text("Daily candle missing")
+    else:
+        assert [{"time": str(exit_day), "value": trade["exit_price"]}] in page.evaluate(
+            "[...dailyTradeSeries].map(series => series.data())"
+        )
+    assert page.evaluate("""day => [...dailyTradeSeries].filter(s => s.options().color === '#f87171')
+        .flatMap(s => s.data()).filter(p => p.time === day).map(p => p.value)""", str(raise_day.date)) == [100]
+    page.get_by_role("checkbox", name="RID [LazyBear]").uncheck()
+    expect(page.locator("#daily-rid-reading")).to_be_hidden()
+    page.evaluate("""([from, to]) => reportCharts['daily-volatility-chart'].timeScale()
+        .setVisibleRange({from, to})""", [expected_before[-5], str(raise_day.date)])
+    page.wait_for_function("""([from, to]) => {
+        const range = reportCharts['daily-chart'].timeScale().getVisibleRange();
+        return range?.from === from && range?.to === to;
+    }""", arg=[expected_before[-5], str(raise_day.date)])
+    page.get_by_role("button", name="5 min", exact=True).click()
+    expect(page.locator("#selected-trade")).to_contain_text("16:00")
+    assert page.evaluate("legendTime") == exit_session.close_utc - 300
+    page.get_by_role("button", name="1 day", exact=True).click()
+    assert page.evaluate("dailyDecodes") == 1
+    page.locator("#scenario").select_option(alternate["id"])
+    expect(daily_details).to_be_hidden()
+
+
 def test_report_handles_no_trades(page, replay_files, tmp_path):
     from equity_backtest.backtest_5m import load_settings, run
     from equity_backtest.report_5m import write_report
@@ -505,6 +609,9 @@ def test_report_handles_no_trades(page, replay_files, tmp_path):
     expect(page.locator("#trades tbody td")).to_have_attribute("colspan", "21")
     expect(page.locator("#ending-equity")).to_have_text("$100,000.00")
     expect(page.locator("#scenarios tbody tr").first.get_by_role("cell", name="—", exact=True)).to_have_count(2)
+    page.get_by_role("button", name="1 day", exact=True).click()
+    expect(page.locator("#daily-availability")).to_contain_text("No daily candles available")
+    expect(page.locator("#daily-trade-details")).to_be_hidden()
 
 
 def test_stop_and_ambiguity_have_distinct_chart_markers(page, replay_files, tmp_path):
@@ -682,6 +789,8 @@ def test_report_exit3_stop_lines_log_and_open_position(page, replay_files, tmp_p
             (109, 110, 100, 107, monday.open_utc + 2100),
         ])
     daily_data = json.loads(daily.read_bytes())
+    for bar in daily_data["bars"]:
+        bar["volume"] = 100
     daily_data["bars"][2].update(open=101, lower=100.9)
     daily.write_text(json.dumps(daily_data), encoding="utf-8")
     settings = replace(load_settings(config), trailing_stop=True, same_day_close=False, next_session_open=False)
@@ -723,6 +832,40 @@ def test_report_exit3_stop_lines_log_and_open_position(page, replay_files, tmp_p
     expect(page.locator("#summary")).to_contain_text("Realized net P&L")
     expect(page.locator("#summary")).to_contain_text("Max closed-balance drawdown")
     expect(page.locator("#provenance")).to_contain_text('"fingerprinted_bars"')
+    page.get_by_role("button", name="1 day", exact=True).click()
+    page.locator("#open-position").get_by_role("button").click()
+    details = page.locator("#daily-trade-details")
+    expect(details).to_contain_text("Open position")
+    expect(details).to_contain_text("Report mark")
+    expect(details).not_to_contain_text("after exit")
+    page.wait_for_function("""day => reportCharts['daily-chart'].timeScale().getVisibleRange()?.to === day""",
+                           arg=str(monday.date))
+
+
+def test_report_without_daily_payload_keeps_intraday_navigation(page, replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.history_5m import sessions
+    from equity_backtest.report_5m import write_report
+
+    _, _, config = replay_files
+    payload = run(load_settings(config), date(2025, 11, 26), date(2025, 12, 1))
+    del payload["daily_chart"]
+    output = tmp_path / "without-daily.html"
+    write_report(output, payload)
+    page.goto(output.as_uri())
+    trade = payload["scenarios"][0]["trades"][0]
+    exit_date = date.fromisoformat(trade["exit_date"])
+    exit_session, = sessions(exit_date, exit_date)
+    expected_fill = min(trade["exit_time"], exit_session.close_utc - 300)
+    page.get_by_role("button", name="Show exit", exact=True).first.click()
+    page.get_by_role("button", name="1 day", exact=True).click()
+    expect(page.locator("#daily-availability")).to_contain_text("No daily candles available")
+    details = page.locator("#daily-trade-details")
+    expect(details).to_contain_text("Exit (selected)")
+    page.mouse.move(0, 0)
+    details.get_by_role("button", name="Show exit on 5 min").press("Enter")
+    expect(page.locator("#selected-trade")).to_contain_text("Exit:")
+    assert page.evaluate("legendTime") == expected_fill
 
 
 def test_report_sorts_stop_sources_and_marks_daily_raise_at_effective_open(page, replay_files, tmp_path):

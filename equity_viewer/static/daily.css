@@ -2,10 +2,11 @@
     --extra-ema-color: #facc5e;
     --atr-color: #55d6bf;
     --atr-sma-color: #91adff;
+    --rid-color: #90a4ae;
 }
 
-#chart { height: max(330px, calc(100dvh - 360px)); }
-#volatility-chart { height: clamp(145px, 22dvh, 260px); }
+.daily-price-chart { height: max(330px, calc(100dvh - 360px)); }
+.daily-volatility-chart { height: clamp(145px, 22dvh, 260px); }
 .volatility-pane { border-top: 1px solid #273246; }
 .pane-legend {
     display: flex;
@@ -19,3 +20,6 @@
 .atr-color { color: var(--atr-color); }
 .atr-sma-color { color: var(--atr-sma-color); }
 .legend .extra-ema dd { color: var(--extra-ema-color); }
+.legend .daily-rid-reading dd { color: var(--rid-color); }
+.legend .daily-rid-reading[hidden] { display: none; }
+.rid-toggle { display: inline-flex; align-items: center; gap: 5px; }

@@ -9,14 +9,14 @@ from urllib.parse import urlsplit
 from equity_backtest.report_5m import CHART_LIBRARY
 from qqq_viewer.server import STATIC as LEGACY_STATIC
 
+from .chart_assets import DAILY_STATIC as STATIC, daily_chart_markup
 from .daily import cache_path, load_snapshot, normalize_ticker
 from .indicators import enrich, validate_periods
 
 
-STATIC = Path(__file__).with_name("static")
 ASSETS = {
-    "/daily": (STATIC / "daily.html", "text/html; charset=utf-8"),
     "/static/daily.js": (STATIC / "daily.js", "application/javascript; charset=utf-8"),
+    "/static/daily-chart.js": (STATIC / "daily-chart.js", "application/javascript; charset=utf-8"),
     "/static/daily.css": (STATIC / "daily.css", "text/css; charset=utf-8"),
     "/static/style.css": (LEGACY_STATIC / "style.css", "text/css; charset=utf-8"),
     "/static/vendor/lightweight-charts.js": (CHART_LIBRARY, "application/javascript"),
@@ -59,6 +59,10 @@ def make_server(port: int, *, ticker: str, cache: Path | None = None,
                     self.send_header("Location", "/daily")
                     self.send_header("Content-Length", "0")
                     self.end_headers()
+                elif path == "/daily":
+                    page = (STATIC / "daily.html").read_text(encoding="utf-8")
+                    self.respond(200, "text/html; charset=utf-8",
+                                 page.replace("{{DAILY_CHART}}", daily_chart_markup()).encode("utf-8"))
                 elif path == "/api/daily":
                     try:
                         snapshot = load_snapshot(path_to_cache, ticker)

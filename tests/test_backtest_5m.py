@@ -42,6 +42,77 @@ def replay_files(tmp_path):
     return store, daily, config
 
 
+def test_report_daily_chart_matches_viewer_and_is_embedded_separately(runner, replay_files, tmp_path):
+    from equity_backtest.report_5m import write_report
+    from equity_viewer.daily import load_snapshot
+    from equity_viewer.indicators import enrich
+    from tests.test_equity_viewer_server import series
+
+    _, daily, config = replay_files
+    snapshot = series(missing=["2025-09-05"])
+    snapshot["ticker"] = "SPY"
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    config.write_text(config.read_text() + "[chart]\ndaily_ema_period=3\ndaily_atr_sma_period=2\n", encoding="utf-8")
+    data = runner.run(runner.load_settings(config))
+    expected = enrich(load_snapshot(daily, "SPY"), ema_period=3, atr_sma_period=2)
+    chart = data["daily_chart"]
+    assert chart["bars"] == expected["bars"]
+    assert chart["missing_sessions"] == ["2025-09-05"]
+    assert chart["settings"] == {"ema_period": 3, "atr_sma_period": 2}
+    output = tmp_path / "offline.html"
+    write_report(output, data)
+    report = output.read_text(encoding="utf-8")
+    daily_json = report.split('<script id="report-daily-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+    ordinary = report.split('<script id="report-data" type="application/json">', 1)[1].split("</script>", 1)[0]
+    assert json.loads(daily_json) == chart
+    assert "daily_chart" not in json.loads(ordinary)
+
+
+def test_report_daily_chart_tolerates_old_caches_and_missing_ohlcv(runner, replay_files):
+    _, daily, config = replay_files
+    snapshot = json.loads(daily.read_bytes())
+    first, missing, third, last = snapshot["bars"]
+    for bar in (first, third, last):
+        bar["volume"] = 120
+    first["ema_20"] = "unknown"
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    data = runner.run(runner.load_settings(config))
+    chart = data["daily_chart"]
+    assert [bar["time"] for bar in chart["bars"]] == [first["time"], third["time"], last["time"]]
+    assert chart["missing_sessions"] == [missing["time"]]
+    assert chart["bars"][0]["ema_20"] is None
+    assert chart["through"] == last["time"]
+    assert data["fingerprints"]["daily_sha256"] == hashlib.sha256(daily.read_bytes()).hexdigest()
+    assert len(data["scenarios"]) == 2
+    daily.write_text(json.dumps({**DAILY_ID, "bars": []}), encoding="utf-8")
+    assert runner.run(runner.load_settings(config))["daily_chart"]["bars"] == []
+
+
+def test_report_daily_chart_ignores_unusable_cutoff_and_nonfinite_indicators(runner, replay_files, tmp_path):
+    from equity_backtest.report_5m import write_report
+
+    _, daily, config = replay_files
+    snapshot = json.loads(daily.read_bytes())
+    snapshot["through"] = "9999-12-31"
+    snapshot["bars"][0].update(volume=1e12, volume_sma_20=1e-300)
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    payload = runner.run(runner.load_settings(config))
+    chart = payload["daily_chart"]
+    assert chart["through"] == snapshot["bars"][-1]["time"]
+    assert chart["bars"][0]["volume_ratio"] is None
+    output = tmp_path / "offline.html"
+    write_report(output, payload)
+    assert output.is_file()
+
+
+@pytest.mark.parametrize("setting", ["daily_ema_period=0", "daily_atr_sma_period=true"])
+def test_report_daily_chart_rejects_invalid_periods(runner, replay_files, setting):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + f"[chart]\n{setting}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="positive integer"):
+        runner.load_settings(config)
+
+
 @pytest.mark.parametrize(("ticker", "contract_id"), [("AAPL", 101001), ("IWM", 101002)])
 def test_generic_cli_replays_verified_stock_and_etf(replay_files, ticker, contract_id, tmp_path):
     import subprocess
@@ -281,6 +352,29 @@ def test_entry4_daily_qualification(runner, condition, qualifies):
     assert changed[str(today)] == facts
 
 
+@pytest.mark.parametrize("period", [1, 3, 20, 50])
+def test_exact_daily_ema_matches_fraction_recurrence(runner, period):
+    from fractions import Fraction
+
+    ema = runner._ExactDailyEMA(period)
+    prices = [Fraction(price) for price in ("10", "9.95", "10.03", "9.96", "9.97", "9.97001", "10.00")] * 12
+    for closes in (prices, prices[::-1]):
+        ema.reset()
+        expected = direction = None
+        for index, close in enumerate(closes):
+            turned_green = False
+            if index + 1 == period:
+                expected = sum(closes[:period]) / period
+            elif expected is not None:
+                updated = expected + (close - expected) * Fraction(2, period + 1)
+                turned_green = direction == "down" and updated > expected
+                if updated != expected:
+                    direction = "up" if updated > expected else "down"
+                expected = updated
+            assert ema.update(close) is turned_green
+            assert ema.value == expected
+
+
 def test_entry4_treats_equal_emas_with_different_periods_as_equal(runner):
     today = date(2025, 12, 1)
     history = sessions(date(2025, 11, 17), date(2025, 11, 28))[-4:]
@@ -291,16 +385,18 @@ def test_entry4_treats_equal_emas_with_different_periods_as_equal(runner):
     assert "entry4_signal_time" not in stats[str(today)]  # Both EMAs equal 9.99 after the fast EMA turns up.
 
 
-@pytest.mark.parametrize("bad", ["enabled=0", "fast_ema_period=0", "slow_ema_period=true", "slow_ema_period=1.5"])
+@pytest.mark.parametrize("bad", ["enabled=0", "fast_ema_period=0", "slow_ema_period=true", "slow_ema_period=1.5",
+                                 "next_day_entry=1", "entry_atr_buffer=-0.01", "entry_atr_buffer=inf", 'start_time="14:32"'])
 def test_entry4_invalid_settings(runner, replay_files, bad):
     _, _, config = replay_files
     config.write_text(config.read_text() + f"[entry4]\n{bad}\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="entry4"):
+    with pytest.raises(ValueError, match="entry4|five-minute"):
         runner.load_settings(config)
 
 
 @pytest.mark.parametrize("entry3_enabled", [False, True])
-def test_entry4_configuration_and_replay(runner, replay_files, entry3_enabled):
+@pytest.mark.parametrize("override_order_settings", [False, True])
+def test_entry4_configuration_and_replay(runner, replay_files, entry3_enabled, override_order_settings):
     store, daily, config = replay_files
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
     rows, _ = entry4_daily_rows(friday.date)
@@ -308,23 +404,33 @@ def test_entry4_configuration_and_replay(runner, replay_files, entry3_enabled):
     daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
     original = runner.load_settings(config)
     assert original.entry4 == runner.Entry4Settings()
+    overrides = 'start_time="14:35"\nentry_atr_buffer=0\nnext_day_entry=true\n' if override_order_settings else ""
     config.write_text(config.read_text() + f"[entry3]\nenabled={str(entry3_enabled).lower()}\n"
                       'start_time="14:30"\nnext_day_entry=false\n'
-                      "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n", encoding="utf-8")
+                      "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n" + overrides, encoding="utf-8")
     with store._connection(write=True) as db:
         db.execute("UPDATE bars SET open=103,high=104,close=100 WHERE time=?", (monday.open_utc + 300 * 60,))
+        db.execute("UPDATE bars SET open=103,high=104,close=100 WHERE time=?", (monday.open_utc + 300 * 61,))
         db.execute("UPDATE metadata SET value=? WHERE key='verified_contiguous_start'", (str(monday.date),))
     settings = replace(runner.load_settings(config), exit4=True, exit5=True)
-    assert settings.entry4 == runner.Entry4Settings(True, 2, 3)
     data = runner.run(settings, monday.date, monday.date)
     cases = {case["id"]: case for case in data["scenarios"] if case["exit_mode"] == "trailing_stop"}
     entries = [1] + ([3] if entry3_enabled else []) + [4]
     assert list(cases) == [*(f"entry{number}" for number in entries), "trailing_stop"]
     assert cases["trailing_stop"]["entry_numbers"] == entries
     events = cases["entry4"]["events"]
-    assert [event["action"] for event in events] == ["signal", "submitted", "activated", "expired"]
-    assert events[1]["time"] == monday.open_utc + 300 * 61
-    assert events[-1]["time"] == monday.close_utc
+    assert [event["action"] for event in events[:3]] == ["signal", "submitted", "activated"]
+    if override_order_settings:
+        assert len(events) == 3
+        assert (events[1]["time"], events[1]["trigger"]) == (monday.open_utc + 300 * 62, 110)
+        tuesday, = sessions(date(2025, 12, 2), date(2025, 12, 2))
+        assert cases["entry4"]["pending_entry"]["expiry_time"] == tuesday.open_utc + 300
+        assert (data["settings"]["entry4"]["start_time"], data["settings"]["entry4"]["entry_atr_buffer"],
+                data["settings"]["entry4"]["next_day_entry"]) == ("14:35", 0, True)
+    else:
+        assert len(events) == 4
+        assert events[1]["time"] == monday.open_utc + 300 * 61
+        assert events[-1]["action"] == "expired" and events[-1]["time"] == monday.close_utc
     assert events[0]["prior_fast_ema"] > events[0]["prior_slow_ema"]
     retained, = data["coverage"]["retained_inputs"]
     assert "entry4_prior_open_check" in retained["roles"]

@@ -23,9 +23,12 @@ entry_atr_buffer = 0.25
 next_day_entry = false
 
 [entry4]
-enabled = false
+enabled = true
+start_time = "09:30"
 fast_ema_period = 20
 slow_ema_period = 50
+entry_atr_buffer = 1.0
+next_day_entry = false
 
 [account]
 starting_balance = 100000

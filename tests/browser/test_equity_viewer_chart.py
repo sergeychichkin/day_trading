@@ -34,6 +34,24 @@ def capture_charts(page):
     page.route("**/static/vendor/lightweight-charts.js", hook)
 
 
+def test_daily_chart_widget_fits_both_panes_and_keeps_indicator_legend(page, tmp_path):
+    snapshot = series()
+    path = tmp_path / "aapl.json"
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    capture_charts(page)
+    dates = [bar["time"] for bar in snapshot["bars"]]
+    with running_daily_server(cache=path, ticker="AAPL", atr_sma_period=2) as url:
+        page.goto(url)
+        expect(page.get_by_role("heading", name="AAPL")).to_be_visible()
+        page.evaluate("([from, to, focus]) => dailyViewerChart.showRange(from, to, focus)", dates[50:53])
+        page.wait_for_function("""([from, to]) => dailyChartsUnderTest.every(({chart}) => {
+            const range = chart.timeScale().getVisibleRange();
+            return range?.from === from && range?.to === to;
+        })""", arg=dates[50:52])
+        expect(page.locator("#legend-rid")).to_have_text("102.00 / 98.00")
+        expect(page.locator("#pane-atr-sma-ratio")).to_have_text("1.00×")
+
+
 def test_daily_viewer_legend_and_series(page, tmp_path):
     snapshot = series()
     path = tmp_path / "aapl.json"
@@ -79,6 +97,47 @@ def test_daily_viewer_legend_and_series(page, tmp_path):
             expect(page.locator("#pane-atr-close")).to_have_text("4.00%")
             expect(page.locator("#pane-atr-sma")).to_have_text(["—", "4.00%"][index])
             expect(page.locator("#pane-atr-sma-ratio")).to_have_text(["—", "1.00×"][index])
+
+
+def test_daily_viewer_rid_segments_and_toggle(page, tmp_path):
+    snapshot = series()
+    bars = snapshot["bars"]
+    for bar in bars[2:6]:
+        bar.update(open=103, high=106, low=101, close=105)
+    path = tmp_path / "aapl.json"
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    capture_charts(page)
+    with running_daily_server(cache=path, ticker="AAPL") as url:
+        page.goto(url)
+        toggle = page.get_by_role("checkbox", name="RID [LazyBear]")
+        expect(toggle).to_be_checked()
+        expect(page.locator("#legend-rid")).to_have_text("102.00 / 98.00")
+        rid_series = "[...dailyChartsUnderTest[0].series].filter(s => s.options().color === '#90a4ae')"
+        plotted = page.evaluate(f"{rid_series}.map(s => s.data().map(p => [p.time, p.value]))")
+        assert plotted == [
+            [[bar["time"], value] for bar in segment]
+            for segment, value in ((bars[2:6], 106), (bars[6:], 102), (bars[2:6], 101), (bars[6:], 98))
+        ]
+        page.locator("#month").fill(bars[3]["time"][:7])
+        page.wait_for_function("day => dailyChartsUnderTest[0].chart.timeScale().getVisibleRange()?.from === day",
+                               arg=bars[0]["time"])
+        chart = page.locator("#chart")
+        chart.scroll_into_view_if_needed()
+        x, mapped_day = page.evaluate("""day => {
+            const scale = dailyChartsUnderTest[0].chart.timeScale();
+            const x = scale.timeToCoordinate(day);
+            return [x, scale.coordinateToTime(x)];
+        }""", bars[3]["time"])
+        assert mapped_day == bars[3]["time"]
+        box = chart.bounding_box()
+        page.mouse.move(box["x"] + x, box["y"] + 55)
+        expect(page.locator("#legend-rid")).to_have_text("106.00 / 101.00")
+        toggle.uncheck()
+        expect(page.locator("#rid-reading")).to_be_hidden()
+        assert page.evaluate(f"{rid_series}.every(s => !s.options().visible)")
+        toggle.check()
+        expect(page.locator("#rid-reading")).to_be_visible()
+        assert page.evaluate(f"{rid_series}.every(s => s.options().visible)")
 
 
 @pytest.mark.parametrize(("flat", "expected"), [(False, "1.11×"), (True, "—")])
@@ -152,7 +211,7 @@ def test_ema_period_one_keeps_line_break_at_missing_session(page, tmp_path):
         page.goto(f"{url}/daily")
         expect(page.get_by_text("EMA 1", exact=True)).to_be_visible()
         segments = page.evaluate("""[...dailyChartsUnderTest[0].series]
-            .filter(s => s.seriesType() === "Line" && s.options().priceScaleId !== "volume")
+            .filter(s => s.seriesType() === "Line" && s.options().color === "#facc5e")
             .map(s => s.data().map(point => point.time))""")
         assert len(segments) == 2
         assert ["2025-08-29", "2025-09-02"] == [day for day in segments[0] if day in ("2025-08-29", "2025-09-02")]

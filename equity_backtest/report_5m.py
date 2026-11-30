@@ -7,9 +7,11 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from equity_viewer.chart_assets import DAILY_STATIC, daily_chart_markup
+
 STATIC = Path(__file__).with_name("static")
 CHART_LIBRARY = STATIC / "vendor" / "lightweight-charts.js"
-TOKENS = re.compile(r"\{\{(TITLE|HEADING|CSS|PAYLOAD|LIBRARY|SCRIPT)\}\}")
+TOKENS = re.compile(r"\{\{(TITLE|HEADING|CSS|PAYLOAD|LIBRARY|SCRIPT|DAILY_CSS|DAILY_MARKUP|DAILY_PAYLOAD|DAILY_SCRIPT)\}\}")
 
 
 def _validate_windows_output_name(path) -> None:
@@ -19,6 +21,10 @@ def _validate_windows_output_name(path) -> None:
         raise ValueError("The report path cannot use Windows alternate data streams.")
     if os.path.isreserved(name):
         raise ValueError("The report path contains a reserved or invalid Windows name.")
+
+
+def _script_json(value) -> str:
+    return json.dumps(value, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c")
 
 
 def write_report(path: Path, data: dict, *, replace_existing: bool = False) -> None:
@@ -36,7 +42,11 @@ def write_report(path: Path, data: dict, *, replace_existing: bool = False) -> N
         "CSS": (STATIC / "report-5m.css").read_text(encoding="utf-8-sig"),
         "LIBRARY": CHART_LIBRARY.read_text(encoding="utf-8-sig"),
         "SCRIPT": (STATIC / "report-5m.js").read_text(encoding="utf-8-sig"),
-        "PAYLOAD": json.dumps(data, allow_nan=False, separators=(",", ":")).replace("<", "\\u003c"),
+        "PAYLOAD": _script_json({key: value for key, value in data.items() if key != "daily_chart"}),
+        "DAILY_PAYLOAD": _script_json(data.get("daily_chart")),
+        "DAILY_MARKUP": daily_chart_markup("daily-"),
+        "DAILY_CSS": (DAILY_STATIC / "daily.css").read_text(encoding="utf-8-sig"),
+        "DAILY_SCRIPT": (DAILY_STATIC / "daily-chart.js").read_text(encoding="utf-8-sig"),
     }
     template = (STATIC / "report-5m.html").read_text(encoding="utf-8-sig")
     report = TOKENS.sub(lambda match: values[match[1]], template)

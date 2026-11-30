@@ -32,4 +32,5 @@ Yahoo earnings coverage can omit real events. Tesla reported its second-quarter 
 ## Evidence
 
 - [Yahoo earnings paging receipts](../data/stock_history/stocks_2007_to_2026-11-27/earnings/coverage.json)
-- [TWS collection log](../data/stock_history/stocks_2007_to_2026-11-27/download-resume.log)
+- [TWS collection log](../data/stock_history/stocks_2007_to_2026-11-27/download-retry.log)
+- [Sierra fallback status](stock-sierra-recovery-2026-11-27.md)

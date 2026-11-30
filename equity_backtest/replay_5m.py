@@ -83,6 +83,17 @@ class Entry4Settings:
     enabled: bool = False
     fast_ema_period: int = 20
     slow_ema_period: int = 50
+    start_time: time | None = None
+    entry_atr_buffer: float | None = None
+    next_day_entry: bool | None = None
+
+    def order_rules(self, defaults: Entry3Settings) -> Entry3Settings:
+        return replace(
+            defaults,
+            start_time=defaults.start_time if self.start_time is None else self.start_time,
+            entry_atr_buffer=defaults.entry_atr_buffer if self.entry_atr_buffer is None else self.entry_atr_buffer,
+            next_day_entry=defaults.next_day_entry if self.next_day_entry is None else self.next_day_entry,
+        )
 
 
 @dataclass(frozen=True)

@@ -206,6 +206,30 @@ def test_truncated_completed_retry_has_a_second_attempt_and_resumes(tmp_path):
     assert client.attempts == 2
 
 
+def test_exhausted_tws_timeouts_get_one_more_attempt_per_explicit_resume(tmp_path):
+    from equity_backtest.acquire_history import pull
+    from equity_backtest.acquisition_archive import Archive
+
+    archive = Archive(tmp_path)
+    key = "2025-11-28"
+    identity = {"ticker": "QQQ"}
+    window = sessions(date.fromisoformat(key), date.fromisoformat(key))
+    timeout = {"status": "timeout", "rows": []}
+    for _ in range(2):
+        archive.save("QQQ", "tws", key, timeout)
+
+    class Transport:
+        def fetch(self, *args):
+            return timeout
+
+    client = Transport()
+    assert len(pull(archive, client, identity, window, "1 D", key)) == 2
+    retried = set()
+    for _ in range(2):
+        assert len(pull(archive, client, identity, window, "1 D", key, retry_timeouts=retried)) == 3
+    assert len(pull(archive, client, identity, window, "1 D", key, retry_timeouts=set())) == 4
+
+
 def test_offline_audit_accepts_only_the_reviewed_spy_daily_change(tmp_path, monkeypatch):
     import json
 

@@ -20,6 +20,7 @@
     .atr-control input[type="number"] { width: 5rem; font: inherit; color: inherit; background: #172335;
         border: 1px solid #3c4c63; border-radius: 5px; padding: 3px 5px; }
 </style>
+<style>{{DAILY_CSS}}</style>
 </head>
 <body>
 <main>
@@ -52,6 +53,13 @@
 </section>
 <section id="trade-chart" aria-labelledby="chart-heading" tabindex="-1">
     <div class="toolbar"><h2 id="chart-heading">Price, Levels and Trades</h2>
+        <div class="timeframe-switch" role="group" aria-label="Chart timeframe">
+            <button id="show-five-minute" type="button" aria-pressed="true">5 min</button>
+            <button id="show-one-day" type="button" aria-pressed="false">1 day</button>
+        </div>
+    </div>
+    <div id="intraday-view">
+    <div class="toolbar">
         <label>Month <select id="month"></select></label>
         <span class="atr-control"><input type="checkbox" id="high-atr"><label for="high-atr">High +</label>
             <input type="number" id="high-atr-multiplier" min="0" step="any" aria-label="High ATR multiplier"> ATR</span>
@@ -62,7 +70,16 @@
         <span class="stress">Session VWAP</span><span class="base">Volume SMA(20)</span>
         <span class="buy-stop">Buy stop</span>
         <span class="negative">Protective stop (dashed line or single-bar dot)</span></p>
-    <p id="chart-legend"></p><div id="price"></div><p id="selected-trade" class="muted" aria-live="polite"></p>
+    <p id="chart-legend"></p><div id="price"></div>
+    </div>
+    <div id="daily-view" class="report-daily-chart" hidden>
+        <div id="daily-chart-host" hidden>
+            <label>Month <input id="daily-month" type="month" min="2000-01" disabled></label>
+        </div>
+        <p id="daily-availability" class="muted" role="status" hidden></p>
+        <div id="daily-trade-details" hidden></div>
+    </div>
+    <p id="selected-trade" class="muted" aria-live="polite"></p>
 </section>
 <section aria-labelledby="trades-heading">
     <h2 id="trades-heading">Executed Trades Log</h2>
@@ -106,8 +123,11 @@
 </section>
 <footer><a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Charts by TradingView</a></footer>
 </main>
+<template id="report-daily-widget">{{DAILY_MARKUP}}</template>
 <script id="report-data" type="application/json">{{PAYLOAD}}</script>
+<script id="report-daily-data" type="application/json">{{DAILY_PAYLOAD}}</script>
 <script>{{LIBRARY}}</script>
+<script>{{DAILY_SCRIPT}}</script>
 <script>{{SCRIPT}}</script>
 </body>
 </html>

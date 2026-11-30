@@ -33,6 +33,20 @@ select { font: inherit; border: 1px solid #3c4c63; padding: 5px 9px; border-radi
 #drawdown { height: 115px; }
 #price { height: 495px; }
 #chart-legend { min-height: 21px; font-variant-numeric: tabular-nums; }
+.timeframe-switch { display: flex; gap: 5px; }
+.timeframe-switch [aria-pressed="true"] { border-color: #70b9ee; background: #273e59; }
+.report-daily-chart .legend, .report-daily-chart .legend dl, .report-daily-chart .legend dl div {
+    display: flex; flex-wrap: wrap; align-items: baseline;
+}
+.report-daily-chart .legend { gap: 6px 16px; padding-block: 8px; font-size: 13px; }
+.report-daily-chart .legend dl { gap: 5px 13px; margin: 0; }
+.report-daily-chart .legend dl div { gap: 4px; }
+.report-daily-chart .legend dd { margin: 0; font-variant-numeric: tabular-nums; }
+.report-daily-chart .legend dt { color: #a5b4c7; }
+.report-daily-chart .chart-body { position: relative; }
+.report-daily-chart #daily-empty { position: absolute; inset: 36px 12px auto; color: #aebbd0; }
+.report-daily-chart footer { justify-content: start; gap: 10px; }
+.report-daily-chart footer a { display: none; }
 pre { overflow-wrap: anywhere; white-space: pre-wrap; }
 a { color: #acd1f5; }
 @media (max-width: 700px) { main { padding: 8px; } section, header { padding: 11px; } #price { height: 400px; } }

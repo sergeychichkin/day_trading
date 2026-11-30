@@ -18,6 +18,8 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
+from equity_viewer.report_data import daily_report_snapshot
+
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
 from .replay_5m import (
@@ -40,6 +42,8 @@ TRADE_CHART_SESSIONS_AFTER = 20
 class ChartSettings:
     high_atr_multiplier: float = 0.25
     low_atr_multiplier: float = 0.5
+    daily_ema_period: int = 50
+    daily_atr_sma_period: int = 60
 
 
 @dataclass(frozen=True)
@@ -158,29 +162,32 @@ def _days(value, key):
     return value
 
 
-def _settings_entry3(data):
-    values = _table(data, "entry3", [field.name for field in fields(Entry3Settings)])
+def _parse_ema_entry_order_settings(values, name):
     _parse_entry_times(values, ("start_time",))
     for key in ("enabled", "next_day_entry"):
         if key in values and type(values[key]) is not bool:
-            raise ValueError(f"entry3.{key} must be a boolean.")
+            raise ValueError(f"{name}.{key} must be a boolean.")
+    if "entry_atr_buffer" in values:
+        buffer = _numeric(values["entry_atr_buffer"], f"{name}.entry_atr_buffer")
+        if buffer < 0:
+            raise ValueError(f"{name}.entry_atr_buffer cannot be negative.")
+        values["entry_atr_buffer"] = buffer
+    if "start_time" in values:
+        _validate_entry_window(values["start_time"], time(15, 55))
+
+
+def _settings_entry3(data):
+    values = _table(data, "entry3", [field.name for field in fields(Entry3Settings)])
+    _parse_ema_entry_order_settings(values, "entry3")
     for key in ("ema_period", "atr_sma_period"):
         if key in values:
             values[key] = _days(values[key], f"entry3.{key}")
-    if "entry_atr_buffer" in values:
-        buffer = _numeric(values["entry_atr_buffer"], "entry3.entry_atr_buffer")
-        if buffer < 0:
-            raise ValueError("entry3.entry_atr_buffer cannot be negative.")
-        values["entry_atr_buffer"] = buffer
-    entry = Entry3Settings(**values)
-    _validate_entry_window(entry.start_time, time(15, 55))
-    return entry
+    return Entry3Settings(**values)
 
 
 def _settings_entry4(data):
     values = _table(data, "entry4", [field.name for field in fields(Entry4Settings)])
-    if "enabled" in values and type(values["enabled"]) is not bool:
-        raise ValueError("entry4.enabled must be a boolean.")
+    _parse_ema_entry_order_settings(values, "entry4")
     for key in ("fast_ema_period", "slow_ema_period"):
         if key in values:
             values[key] = _days(values[key], f"entry4.{key}")
@@ -249,6 +256,9 @@ def load_settings(path: Path) -> BacktestSettings:
         raise ValueError("Slippage must be nonnegative and slippage_bps below 10,000.")
     chart = _table(data, "chart", [field.name for field in fields(ChartSettings)])
     for key, value in chart.items():
+        if key in ("daily_ema_period", "daily_atr_sma_period"):
+            chart[key] = _days(value, f"chart.{key}")
+            continue
         chart[key] = _numeric(value, key)
         if chart[key] < 0:
             raise ValueError(f"{key} cannot be negative.")
@@ -290,13 +300,13 @@ def _daily_snapshot(path, ticker):
         if day in daily:
             raise ValueError(f"Duplicate {ticker} daily snapshot date: {day}.")
         daily[day] = row
-    return daily, digest
+    return daily, digest, snapshot.get("through")
 
 
 class _DailyEMA:
-    def __init__(self, period, *, exact=False):
+    def __init__(self, period):
         self.period = period
-        self.alpha = Fraction(2, period + 1) if exact else 2 / (period + 1)
+        self.alpha = 2 / (period + 1)
         self.reset()
 
     def reset(self):
@@ -319,6 +329,50 @@ class _DailyEMA:
         return turned_green
 
 
+class _ExactDailyEMA:
+    """Keep an exact EMA and reduce its fraction only when the value is read."""
+
+    def __init__(self, period: int):
+        self.period = period
+        self.reset()
+
+    def reset(self):
+        self.count = 0
+        self.numerator = 0
+        self.price_scale = self.weight = 1
+        self.direction = None
+
+    @property
+    def value(self) -> Fraction | None:
+        if self.count < self.period:
+            return None
+        return Fraction(self.numerator, self.price_scale * self.weight)
+
+    def update(self, close: Fraction) -> bool:
+        scale = math.lcm(self.price_scale, close.denominator)
+        if scale != self.price_scale:
+            self.numerator *= scale // self.price_scale
+            self.price_scale = scale
+        close_units = close.numerator * (scale // close.denominator)
+        if self.count < self.period:
+            self.numerator += close_units
+            self.count += 1
+            if self.count == self.period:
+                self.weight = self.period
+            return False
+
+        difference = close_units * self.weight - self.numerator
+        if not difference:
+            return False  # A flat EMA keeps its color.
+        turned_green = self.direction == "down" and difference > 0
+        self.direction = "up" if difference > 0 else "down"
+        # EMA += (close - EMA) * 2 / (period + 1), with a shared integer price scale.
+        factor = self.period + 1
+        self.numerator = self.numerator * factor + 2 * difference
+        self.weight *= factor
+        return turned_green
+
+
 def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | None = None,
                    entry4: Entry4Settings | None = None):
     if not daily:
@@ -335,7 +389,7 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
     entry4_emas = {}
     if entry4:
         # Distinct periods can converge to exactly the same value despite rounding differently as floats.
-        entry4_emas = {period: _DailyEMA(period, exact=True)
+        entry4_emas = {period: _ExactDailyEMA(period)
                        for period in (entry4.fast_ema_period, entry4.slow_ema_period)}
     streak = 0
     bear_streak = 0
@@ -569,6 +623,9 @@ def _wire(settings):
     for key in ("start_time", "end_time"):
         data["entry2"][key] = data["entry2"][key].isoformat(timespec="minutes")
     data["entry3"]["start_time"] = data["entry3"]["start_time"].isoformat(timespec="minutes")
+    entry4_order = settings.entry4.order_rules(settings.entry3)
+    data["entry4"].update(start_time=entry4_order.start_time.isoformat(timespec="minutes"),
+                          entry_atr_buffer=entry4_order.entry_atr_buffer, next_day_entry=entry4_order.next_day_entry)
     data["entry"]["expiry_next_session_et"] = "09:35"
     return data
 
@@ -595,7 +652,7 @@ def _position_mark(position, session, close):
 def run(settings: BacktestSettings, start: date | None = None, end: date | None = None) -> dict:
     ticker = _ticker(settings.ticker)
     contract_id = _contract_id(ticker, settings.contract_id)
-    daily, daily_digest = _daily_snapshot(settings.daily_cache, ticker)
+    daily, daily_digest, daily_cutoff = _daily_snapshot(settings.daily_cache, ticker)
     labels = {key: label for key, label in LEGACY_EXIT_LABELS.items() if getattr(settings, key)}
     daily_rules = tuple((source, rule) for source, enabled, rule in (
         (4, settings.exit4, settings.exit4_settings), (5, settings.exit5, settings.exit5_settings),
@@ -606,6 +663,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         raise ValueError("Enable at least one exit.")
     runs = [(mode, label, mode, [1]) for mode, label in labels.items()]
     managed_entries = settings.managed_entries
+    entry4_order = settings.entry4.order_rules(settings.entry3)
     ema_entries = [number for number in managed_entries if number in (3, 4)]
     if len(managed_entries) > 1:
         runs = [run for run in runs if run[0] != "trailing_stop"] + [
@@ -823,7 +881,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         entry2_prior=entry2_prior if use_entry2 else None,
                         entry3=settings.entry3 if use_entry3 else None,
                         entry3_prior=entry3_prior if use_entry3 else None,
-                        entry4_order_rules=settings.entry3 if use_entry4 else None,
+                        entry4_order_rules=entry4_order if use_entry4 else None,
                         entry4_prior=entry4_prior if use_entry4 else None,
                         blocked_through=blocked_through[case_id],
                         entry1_enabled=1 in case["entry_numbers"],
@@ -892,10 +950,14 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         case["stats"] = _stats(case, initial)
     exit_only_bars = len(tail_bars) if tail_bars is not None else 0
     fingerprinted_bars = sum(item["bars"] for item in retained_inputs) + warmup_bars + signal_bars + exit_only_bars
+    daily_chart = daily_report_snapshot(daily, daily_cutoff, signal_days[0].date, days[-1].date,
+                                        ema_period=settings.chart.daily_ema_period,
+                                        atr_sma_period=settings.chart.daily_atr_sma_period)
     return {
         "ticker": settings.ticker, "settings": _wire(settings), "scenarios": cases, "months": months, "benchmark": benchmark,
         "chart_context": chart_context, "trade_chart_sessions_before": TRADE_CHART_SESSIONS_BEFORE,
         "trade_chart_sessions_after": TRADE_CHART_SESSIONS_AFTER,
+        "daily_chart": daily_chart,
         "fingerprints": {"intraday_sha256": digest.hexdigest(), "daily_sha256": daily_digest},
         "coverage": {"start": signal_days[0].date.isoformat(), "end": signal_days[-1].date.isoformat(),
                      "cache_start": published_start, "cache_end": published_end, "signal_sessions": len(signal_days),

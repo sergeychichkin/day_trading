@@ -1,0 +1,37 @@
+            <div class="legend">
+                <span id="{{PREFIX}}legend-time">—</span>
+                <dl>
+                    <div><dt>O</dt><dd id="{{PREFIX}}legend-open">—</dd></div>
+                    <div><dt>H</dt><dd id="{{PREFIX}}legend-high">—</dd></div>
+                    <div><dt>L</dt><dd id="{{PREFIX}}legend-low">—</dd></div>
+                    <div><dt>C</dt><dd id="{{PREFIX}}legend-close">—</dd></div>
+                    <div><dt>EMA 20</dt><dd id="{{PREFIX}}legend-ema_20">—</dd></div>
+                    <div class="extra-ema"><dt id="{{PREFIX}}extra-ema-label">EMA 50</dt><dd id="{{PREFIX}}legend-extra_ema">—</dd></div>
+                    <div><dt>Upper 10</dt><dd id="{{PREFIX}}legend-upper">—</dd></div>
+                    <div><dt>Lower 10</dt><dd id="{{PREFIX}}legend-lower">—</dd></div>
+                    <div id="{{PREFIX}}rid-reading" class="daily-rid-reading"><dt>RID</dt><dd id="{{PREFIX}}legend-rid">—</dd></div>
+                    <div><dt>Volume Ratio</dt><dd id="{{PREFIX}}legend-volume_ratio">—</dd></div>
+                    <div><dt>ATR/Close %</dt><dd id="{{PREFIX}}legend-atr_close_pct">—</dd></div>
+                    <div><dt>Body/ATR20</dt><dd id="{{PREFIX}}legend-body_atr20">—</dd></div>
+                </dl>
+                <label class="rid-toggle"><input id="{{PREFIX}}toggle-rid" type="checkbox" checked> RID [LazyBear]</label>
+            </div>
+            <div class="chart-body">
+                <div id="{{PREFIX}}daily-panes">
+                    <div id="{{PREFIX}}chart" class="daily-price-chart" role="img" aria-label="Daily prices and volume"></div>
+                    <section class="volatility-pane" aria-label="Daily volatility">
+                        <div class="pane-legend">
+                            <span class="atr-color">ATR/Close % <span id="{{PREFIX}}pane-atr-close">—</span></span>
+                            <span class="atr-sma-color"><span id="{{PREFIX}}atr-sma-label">SMA 60</span> <span id="{{PREFIX}}pane-atr-sma">—</span></span>
+                            <span>ATR/Close % ÷ SMA <span id="{{PREFIX}}pane-atr-sma-ratio">—</span></span>
+                        </div>
+                        <div id="{{PREFIX}}volatility-chart" class="daily-volatility-chart" role="img" aria-label="ATR as a percentage of close and its moving average"></div>
+                    </section>
+                </div>
+                <div id="{{PREFIX}}empty" hidden></div>
+            </div>
+            <footer>
+                <p id="{{PREFIX}}coverage" role="status">Loading daily history…</p>
+                <button id="{{PREFIX}}session-context" type="button" hidden>Show adjacent sessions</button>
+                <a href="https://www.tradingview.com/" target="_blank" rel="noreferrer">Charts by TradingView</a>
+            </footer>

@@ -1,0 +1,80 @@
+"""Prepare daily chart data from the replay's already-read price snapshot."""
+
+from datetime import date, timedelta
+from math import isfinite
+
+from pandas import Timestamp
+
+from equity_backtest.history_5m import sessions
+
+from .daily import INDICATOR_FIELDS, PRICE_FIELDS, _finite, _session_day
+from .indicators import enrich
+
+_CALENDAR_FIRST = Timestamp.min.date() + timedelta(days=1)
+_CALENDAR_LAST = Timestamp.max.date() - timedelta(days=1)
+
+
+def _date_or_none(value):
+    try:
+        day = date.fromisoformat(_session_day(value))
+    except ValueError:
+        return None
+    return day if _CALENDAR_FIRST <= day <= _CALENDAR_LAST else None
+
+
+def _chart_bar(row):
+    opening, high, low, close, volume = (row.get(key) for key in PRICE_FIELDS)
+    try:
+        valid = all(_finite(value) for value in (opening, high, low, close, volume))
+    except OverflowError:
+        return None
+    if not valid or not 0 < low <= min(opening, close) <= max(opening, close) <= high or volume < 0:
+        return None
+    bar = {key: row[key] for key in ("time", *PRICE_FIELDS)}
+    for key in INDICATOR_FIELDS:
+        if key in row:
+            value = row[key]
+            try:
+                bar[key] = value if _finite(value) else None
+            except OverflowError:
+                bar[key] = None
+    if "ema_direction" in row:
+        direction = row["ema_direction"]
+        bar["ema_direction"] = direction if direction in ("up", "down", "neutral") else None
+    return bar
+
+
+def daily_report_snapshot(rows, cutoff, start: date, end: date, *, ema_period: int, atr_sma_period: int) -> dict:
+    dated = {day: row for stamp, row in rows.items() if (day := _date_or_none(stamp)) is not None}
+    first_row = min(dated, default=start)
+    last_row = max(dated, default=None)
+    declared = _date_or_none(cutoff)
+    through = declared if declared is not None and (last_row is None or declared >= last_row) else last_row
+    first = min(first_row, start - timedelta(days=45))
+    context_end = end + timedelta(days=90)
+    try:
+        calendar = sessions(first, max(through or end, context_end))
+    except (ValueError, OverflowError):
+        through = last_row
+        calendar = sessions(first, max(through or end, context_end))
+    dates = [session.date.isoformat() for session in calendar]
+    bars = []
+    missing = []
+    for session in calendar:
+        day = session.date
+        if through is None or not first_row <= day <= through:
+            continue
+        row = dated.get(day)
+        bar = _chart_bar(row) if row is not None else None
+        if bar is None:
+            missing.append(day.isoformat())
+        else:
+            bars.append(bar)
+    snapshot = {"bars": bars, "missing_sessions": missing, "through": through.isoformat() if through else None,
+                "session_dates": dates, "settings": {"ema_period": ema_period, "atr_sma_period": atr_sma_period}}
+    enriched = enrich(snapshot, ema_period=ema_period, atr_sma_period=atr_sma_period)
+    for bar in enriched["bars"]:
+        for key, value in bar.items():
+            if isinstance(value, float) and not isfinite(value):
+                bar[key] = None
+    return enriched

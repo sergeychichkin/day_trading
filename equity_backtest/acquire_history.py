@@ -103,13 +103,19 @@ def fetch_is_terminal(result, window, duration):
     return evidence[day].verified
 
 
-def pull(archive, client, identity, window, duration, key, attempts=2, retry_entitlements=False):
+def pull(archive, client, identity, window, duration, key, attempts=2, retry_entitlements=False,
+         retry_timeouts=None):
     ticker = identity["ticker"]
     prior = archive.responses(ticker, "tws", key)
     retry_access = prior and prior[-1]["status"] == "entitlement" and retry_entitlements
     if prior and not retry_access and fetch_is_terminal(prior[-1], window, duration):
         return prior
     remaining = 1 if retry_access else attempts - sum(row["status"] not in RECOVER_CONNECTION for row in prior)
+    request = (ticker, key)
+    if remaining <= 0 and retry_timeouts is not None and request not in retry_timeouts and any(
+            row["status"] == "timeout" for row in prior):
+        retry_timeouts.add(request)
+        remaining = 1
     for number in range(remaining):
         if number:
             client.wait(3)
@@ -123,8 +129,10 @@ def pull(archive, client, identity, window, duration, key, attempts=2, retry_ent
     return prior
 
 
-def _collect_group(archive, window, port, client_id, symbols, wait_for_slot, inception_dates, retry_entitlements):
+def _collect_group(archive, window, port, client_id, symbols, wait_for_slot, inception_dates, retry_entitlements,
+                   retry_timeouts):
     years = [(str(key), list(group)) for key, group in groupby(window, key=lambda s: s.date.year)]
+    retry_options = {"retry_entitlements": retry_entitlements, "retry_timeouts": set() if retry_timeouts else None}
     for retry, delay in enumerate((0, 30, 90)):
         if delay:
             sleep(delay)
@@ -155,8 +163,7 @@ def _collect_group(archive, window, port, client_id, symbols, wait_for_slot, inc
                             continue
                         evidence = {s.date: SessionEvidence(s) for s in wanted}
                         print(f"TWS {ticker} {year}: checking history", flush=True)
-                        annual = pull(archive, client, identity, wanted, "12 M", year, attempts=2,
-                                      retry_entitlements=retry_entitlements)
+                        annual = pull(archive, client, identity, wanted, "12 M", year, **retry_options)
                         if annual[-1]["status"] == "entitlement":
                             blocked.add(ticker)
                             continue
@@ -166,8 +173,7 @@ def _collect_group(archive, window, port, client_id, symbols, wait_for_slot, inc
                             missing = [s for s in group if not evidence[s.date].verified and not evidence[s.date].conflicts]
                             if not missing:
                                 continue
-                            monthly = pull(archive, client, identity, missing, "1 M", month,
-                                           retry_entitlements=retry_entitlements)
+                            monthly = pull(archive, client, identity, missing, "1 M", month, **retry_options)
                             for i, response in enumerate(monthly, 1):
                                 add_response(evidence, f"{month}#{i}", response, [])
                             if monthly[-1]["status"] == "entitlement":
@@ -177,8 +183,7 @@ def _collect_group(archive, window, port, client_id, symbols, wait_for_slot, inc
                             continue
                         for day, item in evidence.items():
                             if not item.verified and not item.conflicts:
-                                replies = pull(archive, client, identity, [item.session], "1 D", str(day),
-                                               retry_entitlements=retry_entitlements)
+                                replies = pull(archive, client, identity, [item.session], "1 D", str(day), **retry_options)
                                 for i, response in enumerate(replies, 1):
                                     add_response(evidence, f"{day}#{i}", response, [])
                                 if replies[-1]["status"] == "entitlement":
@@ -192,7 +197,8 @@ def _collect_group(archive, window, port, client_id, symbols, wait_for_slot, inc
     raise ConnectionError("TWS did not recover after bounded retries. The archived run can resume.")
 
 
-def collect_intraday(archive, window, port, client_id, workers, inception_dates, retry_entitlements, tickers):
+def collect_intraday(archive, window, port, client_id, workers, inception_dates, retry_entitlements, tickers,
+                     retry_timeouts=False):
     lock = Lock()
     next_start = 0.0
 
@@ -207,7 +213,7 @@ def collect_intraday(archive, window, port, client_id, workers, inception_dates,
         asyncio.set_event_loop(loop)
         try:
             _collect_group(archive, window, port, client_id + index, tickers[index::workers], wait_for_slot,
-                           inception_dates, retry_entitlements)
+                           inception_dates, retry_entitlements, retry_timeouts)
         finally:
             loop.close()
 
@@ -311,6 +317,7 @@ def main(argv=None):
     parser.add_argument("--client-id", type=int, default=186)
     parser.add_argument("--workers", type=int, choices=range(1, 7), default=3)
     parser.add_argument("--retry-entitlements", action="store_true")
+    parser.add_argument("--retry-timeouts", action="store_true", help="Give exhausted timed-out TWS requests one more attempt.")
     parser.add_argument("--volume-unit", choices=("shares", "lots"), required=True)
     parser.add_argument("--through", type=date.fromisoformat)
     parser.add_argument("--stage", choices=("all", "daily", "earnings", "intraday", "audit"), default="all")
@@ -350,7 +357,7 @@ def main(argv=None):
             window = sessions(FLOOR, through)
             if args.stage in {"intraday", "all"}:
                 collect_intraday(archive, window, args.port, args.client_id, args.workers, inception_dates,
-                                 args.retry_entitlements, manifest["tickers"])
+                                 args.retry_entitlements, manifest["tickers"], args.retry_timeouts)
                 atomic_json(root / "intraday-complete.json", {"finished_at": datetime.now(timezone.utc).isoformat()})
             if args.stage in {"audit", "all"}:
                 earnings = validate_earnings(archive, manifest["tickers"], FLOOR, through) if args.preset == "stocks" else {}

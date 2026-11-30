@@ -13,7 +13,7 @@ python -m venv .venv
 
 ## Run the replay
 
-The included SPY config enables Entries 1–3 and uses the installed SPY caches. Set `[entry4].enabled = true` to include Entry 4. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default report for the selected dates and enabled entries, for example `output/SPY_5m_entry1_entry2_entry3_entry4_2020-01-02_2020-12-31.html`. [SPY config](config/SPY.toml)
+The included SPY config uses the installed SPY caches. Toggle optional entries using `enabled` in their config sections. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default report for the selected dates and enabled entries, for example `output/SPY_5m_entry1_entry2_entry3_entry4_2020-01-02_2020-12-31.html`. [SPY config](config/SPY.toml)
 
 When a managed replay includes multiple entries, the report opens on **Combined**. Use the **Entry** dropdown to switch between the enabled entries and **Combined**. Each view starts with the configured balance. Combined shares one account across its entries.
 
@@ -80,11 +80,14 @@ On the preceding completed NYSE session, require the fast daily close EMA to tur
 ```toml
 [entry4]
 enabled = true
+start_time = "14:30"
 fast_ema_period = 20
 slow_ema_period = 50
+entry_atr_buffer = 0.25
+next_day_entry = false
 ```
 
-Entry 4 uses the buy stop, protective stop, sizing and Exits 4 and 5 described for Entry 3. It reads `start_time`, `entry_atr_buffer` and `next_day_entry` from `[entry3]`, including when Entry 3 is disabled. When enabled, Entry 4 gets a standalone report view and participates in Combined. The order audit shows both prior daily EMA values.
+Entry 4 uses the buy stop formula, protective stop, sizing and Exits 4 and 5 described for Entry 3. Set Entry 4’s start time, ATR buffer and order expiry with `start_time`, `entry_atr_buffer` and `next_day_entry` under `[entry4]`. Any omitted order setting uses the corresponding `[entry3]` setting, including when Entry 3 is disabled. When enabled, Entry 4 gets a standalone report view and participates in Combined. The order audit shows both prior daily EMA values.
 
 All entries require a flat account with no working entry order to submit. When multiple entries qualify on the same bear candle, the first valid submission in entry-number order wins. A waiting entry can use a later eligible bear after an earlier order or position resolves. The candle that closes a position or rejects a working order is ineligible. The optional same-day-close and next-session-open comparisons use Entry 1 only.
 
@@ -126,6 +129,13 @@ toolbar. The legend shows the buffer amount and guide price for each enabled
 overlay at the selected candle. Set the report defaults under `[chart]`.
 Trade entry and exit links show two prior and up to 20 following trading sessions
 around the selected fill. The report shows when cache coverage is shorter.
+Use **1 day** in the trade chart to see the viewer's two daily panes, including
+RID and ATR/Close. A selected trade opens with its full holding period, 20 trading
+sessions before entry, and 40 after exit when available. The daily view shows
+entry and exit fills and the protective stop history. Select **5 min** to return
+to the selected fill. Both views work offline in the report. The daily chart
+uses `[chart].daily_ema_period` and `[chart].daily_atr_sma_period` with defaults
+of 50 and 60, respectively.
 Order-event buttons bring the selected session into view. The chart
 marks protective stops and their adjustments, same-day closes, next opens,
 and ambiguous stop bars. MFE and MAE use the simulated entry fill minus the
@@ -155,6 +165,7 @@ The downloader fetches regular-session daily OHLCV without dividend adjustment, 
 The **Month** picker fits both panes to a month. Pan or zoom either pane to move both; hover either pane to update the legend. For a month with just one cached bar, **Show adjacent sessions** restores the surrounding dates.
 
 - The price chart keeps EMA(20), the two prior-10-session daily levels, and the volume and volume SMA(20) plots. It adds a close **EMA(50)**; use `--ema-period` on the server to change it.
+- **RID [LazyBear]** shows gray upper and lower Range Identifier bands with a hover reading and a visibility toggle. A range starts at the session's high and low. Its close must stay strictly more than one cent inside both bounds, and a range lasts at most 25 sessions before its bounds are recalculated. The chart draws stretches with at least three consecutive sessions at the same bounds.
 - The legend shows **Volume Ratio** (`volume ÷ volume SMA(20)`), **ATR/Close %** (`100 × Wilder ATR(20) ÷ close`), and **Body/ATR20** (`abs(close − open) ÷ ATR(20)`).
 - The lower pane plots **ATR/Close %** and its **SMA(60)**. Its legend shows both values for the selected session and their ratio as a multiple (e.g., `1.25×` means 25% above the SMA). To use a 40-session average, start the server with `--atr-sma-period 40`. Both period flags take positive integers and leave the cache untouched.
 - Averages include the displayed session. Indicators carry across months and scheduled closures, but restart after a missing scheduled session. The legend shows `—` before warmup or when a ratio's denominator is zero.
