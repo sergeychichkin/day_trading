@@ -265,7 +265,10 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
     function paintTradeOverlay() {
         for (const [chart, line] of tradeLines) chart.removeSeries(line);
         tradeLines.length = 0;
-        if (!plottedBars || !tradeOverlay.stops.length && !tradeOverlay.fills.length) return;
+        if (!plottedBars || !tradeOverlay.stops.length && !tradeOverlay.fills.length) {
+            candles.setMarkers([]);
+            return;
+        }
         const stops = new Map(tradeOverlay.stops.map(point => [point.date, point.stop]));
         plotLine(priceChart, plottedBars.map(({time}) => ({time, stop: stops.get(time)})), "stop", {
             color: "#f87171", lineStyle: LightweightCharts.LineStyle.Dashed,
@@ -273,9 +276,13 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
         }, {collection: tradeLines});
         const plottedDates = new Set(plottedBars.map(bar => bar.time));
         const groups = new Map();
+        const fillsByPrice = new Map();
         const fills = tradeOverlay.fills.filter(fill => plottedDates.has(fill.date))
             .sort((a, b) => a.date.localeCompare(b.date));
         for (const fill of fills) {
+            const priceKey = `${fill.date}:${fill.price}`;
+            if (!fillsByPrice.has(priceKey)) fillsByPrice.set(priceKey, []);
+            fillsByPrice.get(priceKey).push(fill);
             const key = `${fill.side}:${fill.selected}`;
             if (!groups.has(key)) groups.set(key, []);
             const batches = groups.get(key);
@@ -287,6 +294,13 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             }
             batch.push(fill);
         }
+        // If price dots overlap, the candles stack a separate arrow for each fill.
+        const overlappingFills = [...fillsByPrice.values()].filter(fills => fills.length > 1).flat();
+        candles.setMarkers(overlappingFills.map(fill => {
+            const entry = fill.side === "entry";
+            return {time: fill.date, position: entry ? "belowBar" : "aboveBar",
+                shape: entry ? "arrowUp" : "arrowDown", color: entry ? green : red};
+        }));
         for (const batches of groups.values()) {
             for (const batch of batches) {
                 const {side, selected} = batch[0];

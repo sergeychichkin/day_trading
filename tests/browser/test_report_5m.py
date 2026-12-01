@@ -20,6 +20,8 @@ def capture_price(page):
                         window.reportCharts[element.id] = chart;
                         if (element.id === 'daily-chart') {
                             window.dailyTradeSeries = new Set();
+                            const makeCandles = chart.addCandlestickSeries.bind(chart);
+                            chart.addCandlestickSeries = options => window.dailyCandles = makeCandles(options);
                             const add = chart.addLineSeries.bind(chart);
                             const remove = chart.removeSeries.bind(chart);
                             chart.addLineSeries = options => {
@@ -654,7 +656,7 @@ def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_pa
                 "entry_time": session.open_utc + 600, "exit_time": session.open_utc + 900,
                 "entry_price": entry_price, "exit_price": exit_price}
 
-    scenario["trades"] = [closed(tuesday, 103, 99), closed(wednesday, 104, 98), closed(friday, 105, 97)]
+    scenario["trades"] = [closed(tuesday, 103, 99), closed(wednesday, 104, 104), closed(friday, 105, 97)]
     scenario["open_position"] = {
         "entry_date": str(friday.date), "entry_time": friday.open_utc + 1200, "entry_price": 106,
         "initial_stop": 96, "active_stop": 96, "mark_time": friday.close_utc, "mark_price": 105,
@@ -675,11 +677,14 @@ def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_pa
             .filter(series => series.options().lineVisible === false && series.options().pointMarkersVisible)
             .flatMap(series => series.data().map(point => [point.time, point.value, series.options().pointMarkersRadius]))"""))
 
-    expected = [["2025-11-26", 98, 4], ["2025-11-26", 104, 4], ["2025-11-28", 97, 4],
+    expected = [["2025-11-26", 104, 4], ["2025-11-26", 104, 4], ["2025-11-28", 97, 4],
                 ["2025-11-28", 105, 4], ["2025-11-28", 106, 4]]
     details = page.locator("#daily-trade-details")
     expect(details).to_be_hidden()
     assert fills() == expected
+    assert page.evaluate("dailyCandles.markers().map(({time, position, shape}) => [time, position, shape])") == [
+        ["2025-11-26", "belowBar", "arrowUp"], ["2025-11-26", "aboveBar", "arrowDown"],
+    ]
     page.locator("#trades tbody tr").filter(has_text="104.00").locator("td").first.click()
     expect(details).to_contain_text("Entry (selected)")
     expect(details).to_contain_text("Initial protective stop")
@@ -688,6 +693,7 @@ def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_pa
     page.locator("#scenario").select_option(alternate["id"])
     expect(details).to_be_hidden()
     assert fills() == [["2025-11-26", 96, 4], ["2025-11-26", 107, 4]]
+    assert page.evaluate("dailyCandles.markers()") == []
 
 
 def test_report_handles_no_trades(page, replay_files, tmp_path):
