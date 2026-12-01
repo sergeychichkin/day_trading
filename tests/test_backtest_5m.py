@@ -446,6 +446,8 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     rows, _ = entry3_daily_rows(friday.date)
     today = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102, "lower": 101.50}
     rows[str(monday.date)] = today
+    for row in rows.values():
+        row["volume"] = 100
 
     def write_daily():
         daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
@@ -463,6 +465,8 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     complete = runner.run(settings, monday.date, monday.date)
     trade, = entry3_case(complete)["trades"]
     assert (trade["entry_number"], trade["initial_stop"], trade["prior_daily"]["date"]) == (3, 101, str(friday.date))
+    readings = {bar["time"]: bar["rid_days"] for bar in complete["daily_chart"]["bars"]}
+    assert trade["daily_rid_days"] == readings[str(friday.date)]
     assert trade["entry_trigger"] > rows[str(friday.date)]["high"] == 110
     assert entry3_case(complete)["events"][0]["time"] == monday.open_utc + 300
 
@@ -609,7 +613,11 @@ def test_legacy_order_lifetime_loads_with_notice(runner, replay_files):
 
 @pytest.mark.parametrize("outcome", ["filled", "expired", "rejected"])
 def test_runner_tracks_overnight_order_across_month_and_cutoff(runner, replay_files, outcome):
-    store, _, config = replay_files
+    store, daily, config = replay_files
+    snapshot = json.loads(daily.read_bytes())
+    for row in snapshot["bars"]:
+        row["volume"] = 100
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
     friday, monday = map(date.fromisoformat, ("2025-11-28", "2025-12-01"))
     friday_session, monday_session = sessions(friday, monday)
     with store._connection(write=True) as db:
@@ -622,7 +630,8 @@ def test_runner_tracks_overnight_order_across_month_and_cutoff(runner, replay_fi
     assert short["pending_entry"]["expiry_time"] == monday_session.open_utc + 300
     assert short["pending_entry"]["mark_time"] == friday_session.close_utc - 300
     assert not any(event["action"] in {"filled", "expired"} for event in short["events"])
-    full = runner.run(cfg, friday, monday)["scenarios"]
+    report = runner.run(cfg, friday, monday)
+    full = report["scenarios"]
     for case in full:
         submitted = next(event for event in case["events"] if event["action"] == "submitted")
         order_events = [event for event in case["events"] if event.get("order_id") == submitted["order_id"]]
@@ -634,6 +643,16 @@ def test_runner_tracks_overnight_order_across_month_and_cutoff(runner, replay_fi
         assert full[0]["trades"][0]["date"] == str(monday)
         assert full[0]["trades"][0]["holding_days"] == 1
         assert full[0]["trades"][0]["initial_stop"] == 98
+        trade = full[0]["trades"][0]
+        readings = {bar["time"]: bar["rid_days"] for bar in report["daily_chart"]["bars"]}
+        reference = trade["prior_daily"]["date"]
+        assert reference == "2025-11-26"
+        assert trade["daily_rid_days"] == readings[reference] == 1
+        assert readings[trade["date"]] == 3
+        next(row for row in snapshot["bars"] if row["time"] == reference).pop("volume")
+        daily.write_text(json.dumps(snapshot), encoding="utf-8")
+        without_reference = runner.run(cfg, friday, monday)["scenarios"][0]["trades"][0]
+        assert without_reference["daily_rid_days"] is None
 
 
 def test_overlap_keeps_atr_and_ignores_current_daily_high_low_close(runner, replay_files):

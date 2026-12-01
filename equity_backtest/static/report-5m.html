@@ -86,7 +86,8 @@
     <p class="muted">Times are New York. Intrabar fills use the candle's start time.
         MFE and MAE use the original risk per share and prices observable while the trade was open.</p>
     <p class="muted">Daily values use the NYSE session before the signal. EMA20 streak counts consecutive green (+) or red (−) days.
-        Body is |close − open|. ATR20 uses Wilder smoothing.</p>
+        Body is |close − open|. ATR20 uses Wilder smoothing. RID Days counts consecutive closes inside the active range. A reset shows 0.
+        Select a trade row for its entry or its exit time for the exit.</p>
     <div class="scroll"><table id="trades">
         <thead><tr><th data-sort="entry_number">Entry</th><th data-sort="date">Entry<br> session</th><th data-sort="signal_time">Signal<br> candle</th>
             <th data-sort="entry_time">Entry<br> time</th><th data-sort="entry_price">Entry<br> fill</th>
@@ -96,7 +97,7 @@
             <th data-sort="exit_reason">Exit<br> reason</th>
             <th data-sort="ema20_streak">Daily EMA20<br> streak</th><th data-sort="volume_sma20_ratio">Daily Vol<br> / SMA20</th>
             <th data-sort="body_atr20_ratio">Daily Body<br> / ATR20</th><th data-sort="atr20_close_pct">Daily ATR20<br> / Close (%)</th>
-            <th data-sort="entry_time" title="Sort chart controls by entry time">Chart</th>
+            <th data-sort="daily_rid_days">Daily RID Days</th>
             <th data-sort="commission">Commission</th><th data-sort="slippage">Slippage</th><th data-sort="shares">Shares</th></tr></thead>
         <tbody></tbody>
     </table></div>

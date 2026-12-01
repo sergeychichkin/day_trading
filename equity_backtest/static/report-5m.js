@@ -600,14 +600,27 @@ function drawTradeLog() {
             exitName(trade),
             streak > 0 ? `+${streak}` : streak ?? "—", daily.volume_sma20_ratio?.toFixed(2) ?? "—",
             daily.body_atr20_ratio?.toFixed(2) ?? "—", pct(daily.atr20_close_pct),
-            "", money(trade.commission), money(trade.slippage), count.format(trade.shares),
+            trade.daily_rid_days ?? "—", money(trade.commission), money(trade.slippage), count.format(trade.shares),
         ]);
         const pnl = row.cells[11];
         if (trade.pnl > 0) pnl.classList.add("positive");
         if (trade.pnl < 0) pnl.classList.add("negative");
+        row.tabIndex = 0;
         row.addEventListener("click", () => jumpTrade(trade, false));
-        const controls = row.cells[17];
-        controls.append(button("Show entry", () => jumpTrade(trade, false)), " ", button("Show exit", () => jumpTrade(trade, true)));
+        row.addEventListener("keydown", event => {
+            if (event.target === row && event.key === "Enter") jumpTrade(trade, false);
+        });
+        const exitCell = row.cells[6];
+        const exitLink = document.createElement("a");
+        exitLink.href = "#trade-chart";
+        exitLink.textContent = exitCell.textContent;
+        exitLink.setAttribute("aria-label", `Show exit at ${exitLink.textContent}`);
+        exitLink.addEventListener("click", event => {
+            event.preventDefault();
+            event.stopPropagation();
+            jumpTrade(trade, true);
+        });
+        exitCell.replaceChildren(exitLink);
     }
 }
 

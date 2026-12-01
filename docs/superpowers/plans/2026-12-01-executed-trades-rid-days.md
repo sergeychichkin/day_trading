@@ -30,11 +30,11 @@
 
 **Interfaces:** `enrich(...)` emits `rid_days: int` on each usable bar. Each closed trade’s ordinary payload contains `daily_rid_days: int | None`.
 
-- [ ] Extend the viewer RID tests to assert `0, 1, 2` on uninterrupted sessions, `0` for exact buffer boundaries and outside closes, `24` on the last session of a full range, and `0` both on the range limit reset and on the first usable session after a gap.
-- [ ] Add a runner regression test for an overnight fill. Assert `trade["daily_rid_days"]` matches the enriched bar keyed by `trade["prior_daily"]["date"]` and differs from the fill-date reading. Test `None` with a missing or unusable chart candle on the reference date. Use existing Entry 3/4 reference-date fixtures to verify their signal association.
-- [ ] Run `.venv/Scripts/python -m pytest tests/test_equity_viewer_server.py tests/test_backtest_5m.py -k 'rid or daily_chart' -q` and observe the missing RID fields.
-- [ ] In `enrich`, publish `rid_age - 1` using the existing RID state. In `run`, build a date lookup once from the enriched daily chart snapshot, then populate `daily_rid_days` from each trade’s existing `prior_daily.date`. Keep the daily chart data separately embedded.
-- [ ] Run `.venv/Scripts/python -m pytest tests/test_equity_viewer_server.py tests/test_backtest_5m.py -q` and confirm the runner and viewer tests pass.
+- [x] Extend the viewer RID tests to assert `0, 1, 2` on uninterrupted sessions, `0` for exact buffer boundaries and outside closes, `24` on the last session of a full range, and `0` both on the range limit reset and on the first usable session after a gap.
+- [x] Add a runner regression test for an overnight fill. Assert `trade["daily_rid_days"]` matches the enriched bar keyed by `trade["prior_daily"]["date"]` and differs from the fill-date reading. Test `None` with a missing or unusable chart candle on the reference date. Use existing Entry 3/4 reference-date fixtures to verify their signal association.
+- [x] Run `.venv/Scripts/python -m pytest tests/test_equity_viewer_server.py tests/test_backtest_5m.py -k 'rid or daily_chart' -q` and observe the missing RID fields.
+- [x] In `enrich`, publish `rid_age - 1` using the existing RID state. In `run`, build a date lookup once from the enriched daily chart snapshot, then populate `daily_rid_days` from each trade’s existing `prior_daily.date`. Keep the daily chart data separately embedded.
+- [x] Run `.venv/Scripts/python -m pytest tests/test_equity_viewer_server.py tests/test_backtest_5m.py -q` and confirm the runner and viewer tests pass.
 
 ### Task 2. Replace the controls and document the report
 
@@ -42,7 +42,13 @@
 
 **Interfaces:** `drawTradeLog()` reads `trade.daily_rid_days`. Entry row activation reuses `jumpTrade(trade, false)` and the exit time link reuses `jumpTrade(trade, true)`.
 
-- [ ] Extend the browser sort check with readings `0`, `2`, `10`, and a missing field. Assert the two numeric sort orders and `—` last in both. Assert that the old Chart header and its two buttons are gone, then exercise row entry and exit time navigation in both timeframes, including keyboard activation. Update existing browser locators to use the new navigation while keeping their assertions on range, labels and exact fill times.
-- [ ] Run `.venv/Scripts/python -m pytest tests/browser/test_report_5m.py -k 'trade_log_sorts or daily_long_trade' -q` and observe the missing column and exit link.
-- [ ] Replace the Chart heading and cells with the sortable RID count. Use `??` for the missing value so `0` is visible. Make the exit timestamp a link and stop its click from bubbling to the row. Preserve entry activation by clicking the row and allow Enter when the row itself has focus. Explain the column and navigation in the README and report text.
-- [ ] Run `.venv/Scripts/python -m pytest -q` and `git diff --check`. Regenerate `output/SPY_5m_daily_trade_view.html`, verify the new column and fill navigation offline, and compare the SPY simulation results ignoring the new display field. Record the results here. Commit isolated feature changes only where they can be staged without including earlier edits.
+- [x] Extend the browser sort check with readings `0`, `2`, `10`, and a missing field. Assert the two numeric sort orders and `—` last in both. Assert that the old Chart header and its two buttons are gone, then exercise row entry and exit time navigation in both timeframes, including keyboard activation. Update existing browser locators to use the new navigation while keeping their assertions on range, labels and exact fill times.
+- [x] Run `.venv/Scripts/python -m pytest tests/browser/test_report_5m.py -k 'trade_log_sorts or daily_long_trade' -q` and observe the missing column and exit link.
+- [x] Replace the Chart heading and cells with the sortable RID count. Use `??` for the missing value so `0` is visible. Make the exit timestamp a link and stop its click from bubbling to the row. Preserve entry activation by clicking the row and allow Enter when the row itself has focus. Explain the column and navigation in the README and report text.
+- [x] Run `.venv/Scripts/python -m pytest -q` and `git diff --check`. Regenerate `output/SPY_5m_daily_trade_view.html`, verify the new column and fill navigation offline, and compare the SPY simulation results ignoring the new display field. Record the results here. Commit isolated feature changes only where they can be staged without including earlier edits.
+
+## Verification
+
+- The runner and viewer suite passed 145 tests. The full suite passed 406 tests with one IBKR dependency deprecation warning. Git whitespace checks passed.
+- Offline Edge verified RID sorting and both entry and exit navigation in each timeframe on the regenerated SPY report. Scenarios, coverage, benchmark, and input fingerprints matched the baseline after omitting the new display field.
+- The independent review found no issues.

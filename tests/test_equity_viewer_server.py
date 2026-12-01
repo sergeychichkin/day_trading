@@ -78,6 +78,7 @@ def test_flat_zero_denominators():
 @pytest.mark.parametrize(("close", "expected"), [
     (101.99, (104, 96)), (98.01, (104, 96)),
     (101.9899, (102, 98)), (98.0101, (102, 98)),
+    (104, (104, 96)), (96, (104, 96)),
 ])
 def test_rid_strict_cent_boundaries(close, expected):
     from equity_viewer.indicators import enrich
@@ -86,6 +87,7 @@ def test_rid_strict_cent_boundaries(close, expected):
     snapshot["bars"][1].update(high=104, low=96, close=close)
     last = enrich(snapshot)["bars"][-1]
     assert (last["rid_up"], last["rid_down"]) == expected
+    assert last["rid_days"] == (1 if expected == (102, 98) else 0)
     assert "rid_up" not in snapshot["bars"][1]
 
 
@@ -97,6 +99,7 @@ def test_rid_resets_after_25_sessions_and_after_a_gap():
     bars = enrich(snapshot)["bars"]
     assert all((bar["rid_up"], bar["rid_down"]) == (102, 98) for bar in bars[:25])
     assert all((bar["rid_up"], bar["rid_down"]) == (104, 96) for bar in bars[25:])
+    assert [bar["rid_days"] for bar in bars] == [*range(25), 0, 1]
 
     gap_snapshot = series(count=3)
     missing = gap_snapshot["bars"].pop(1)
@@ -104,6 +107,7 @@ def test_rid_resets_after_25_sessions_and_after_a_gap():
     gap_snapshot["bars"][-1].update(high=104, low=96)
     last = enrich(gap_snapshot)["bars"][-1]
     assert (last["rid_up"], last["rid_down"]) == (104, 96)
+    assert last["rid_days"] == 0
 
 
 def test_api_serves_custom_settings_read_only(tmp_path):

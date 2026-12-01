@@ -63,5 +63,6 @@ def enrich(snapshot: dict, *, ema_period: int = 50, atr_sma_period: int = 60) ->
             "extra_ema": ema,
             "rid_up": rid_up,
             "rid_down": rid_down,
+            "rid_days": rid_age - 1,
         })
     return {**snapshot, "bars": bars}

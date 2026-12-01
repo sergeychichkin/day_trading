@@ -953,6 +953,11 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
     daily_chart = daily_report_snapshot(daily, daily_cutoff, signal_days[0].date, days[-1].date,
                                         ema_period=settings.chart.daily_ema_period,
                                         atr_sma_period=settings.chart.daily_atr_sma_period)
+    rid_days_by_date = {bar["time"]: bar["rid_days"] for bar in daily_chart["bars"]}
+    for case in cases:
+        for trade in case["trades"]:
+            reference = trade["prior_daily"]
+            trade["daily_rid_days"] = rid_days_by_date.get(reference["date"]) if reference else None
     return {
         "ticker": settings.ticker, "settings": _wire(settings), "scenarios": cases, "months": months, "benchmark": benchmark,
         "chart_context": chart_context, "trade_chart_sessions_before": TRADE_CHART_SESSIONS_BEFORE,

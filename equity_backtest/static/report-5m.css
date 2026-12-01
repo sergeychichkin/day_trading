@@ -21,6 +21,7 @@ th, .muted { color: #a9bad0; font-size: 12px; }
 #trades th, #trades tbody tr { cursor: pointer; }
 #trades tbody tr:hover, #trades tbody tr[aria-selected="true"] { background: #1c3046; }
 #trades tbody tr:focus-visible, #trades th:focus-visible { outline: 1px solid #70b9ee; }
+#trades tbody a { color: #8fceff; }
 .toolbar { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
 select { font: inherit; border: 1px solid #3c4c63; padding: 5px 9px; border-radius: 5px; background: #172335; color: inherit; }
 .key { display: flex; gap: 20px; flex-wrap: wrap; }

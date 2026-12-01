@@ -127,8 +127,14 @@ checks, their bar counts and roles, and the total number of fingerprinted
 bars. The High and Low ATR guides start off. Edit each multiplier in the chart
 toolbar. The legend shows the buffer amount and guide price for each enabled
 overlay at the selected candle. Set the report defaults under `[chart]`.
-Trade entry and exit links show two prior and up to 20 following trading sessions
-around the selected fill. The report shows when cache coverage is shorter.
+Select a trade row to open its entry, or click **Exit time** to open its exit.
+In **5 min**, the chart shows two prior and up to 20 following trading sessions
+around the fill and reports shorter cache coverage.
+**Daily RID Days** is sortable and counts consecutive NYSE closes that extend
+the active RID range through the same signal-reference candle as the other daily
+columns. A close must be strictly more than one cent inside both bounds. A new
+range shows `0`, including resets at the 25-session limit or after a gap. An
+unavailable reference candle shows `—`.
 Use **1 day** in the trade chart to see the viewer's two daily panes, including
 RID and ATR/Close. A selected trade opens with its full holding period, 20 trading
 sessions before entry, and 40 after exit when available. The daily view shows

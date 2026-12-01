@@ -190,7 +190,7 @@ def test_report_switches_exit_modes_and_charts_trade_and_tail_exit(page, replay_
     expect(page.locator("#trades tbody td").nth(8)).to_have_text("2")
     expect(page.locator("#ending-equity")).to_have_text(f"${expected_equity[1]:,.2f}")
     expect(page.locator("#trades .positive")).to_have_css("color", "rgb(88, 218, 186)")
-    page.get_by_role("button", name="Show entry").press("Enter")
+    page.locator("#trades tbody tr").press("Enter")
     expect(page.locator("#month")).to_have_value("2025-11")
     expect(page.locator("#trade-chart")).to_be_in_viewport()
     expect(page.locator("#chart-legend")).to_contain_text("Upper 101.00")
@@ -206,7 +206,7 @@ def test_report_switches_exit_modes_and_charts_trade_and_tail_exit(page, replay_
     expect(page.locator("#selected-trade")).to_contain_text("Order event")
     expect(page.locator("#trade-chart")).to_be_in_viewport()
     page.mouse.move(0, 0)
-    page.get_by_role("button", name="Show exit").press("Enter")
+    page.locator("#trades tbody").get_by_role("link").press("Enter")
     expect(page.locator("#month")).to_have_value("2025-11")
     expect(page.locator("#chart-legend")).to_contain_text("Dec 1, 2025")
     expect(page.locator("#selected-trade")).to_contain_text("0 of 20 following sessions")
@@ -214,7 +214,7 @@ def test_report_switches_exit_modes_and_charts_trade_and_tail_exit(page, replay_
     page.locator("#scenario").select_option("same_day_close")
     expect(page.locator("#month option")).to_have_text(["2025-11"])
     page.locator("#scenario").select_option("next_session_open")
-    page.get_by_role("button", name="Show exit").click()
+    page.locator("#trades tbody").get_by_role("link").click()
     expect(page.locator("#month")).to_have_value("2025-11")
     expect(page.locator("#execution")).to_contain_text("Ambiguous")
     expect(page.locator("#trades thead")).to_contain_text("Commission")
@@ -250,7 +250,7 @@ def test_trade_log_sorts_numbers_text_dates_and_missing_values(page, replay_file
     headings = log.locator("th").all_text_contents()
     assert headings[0] == "Entry"
     assert headings[11:13] == ["Net P&L", "Exit reason"]
-    assert headings[-4:] == ["Chart", "Commission", "Slippage", "Shares"]
+    assert headings[-4:] == ["Daily RID Days", "Commission", "Slippage", "Shares"]
     expect(log.locator("th button")).to_have_count(21)
     expect(log.get_by_role("columnheader", name="Daily ATR20 / Close (%)").locator("button br")).to_have_count(1)
     expect(log.locator("tbody td:first-child")).to_have_text(["2", "1"])
@@ -266,7 +266,7 @@ def test_trade_log_sorts_numbers_text_dates_and_missing_values(page, replay_file
         ("Days", [last, first], [first, last]),
         ("Exit reason", [last, first], [first, last]),
         ("Daily EMA20 streak", [last, first], [last, first]),
-        ("Chart", [first, last], [last, first]),
+        ("Entry time", [first, last], [last, first]),
     ):
         header = log.get_by_role("columnheader", name=name, exact=True)
         control = header.get_by_role("button")
@@ -278,11 +278,35 @@ def test_trade_log_sorts_numbers_text_dates_and_missing_values(page, replay_file
         expect(sessions).to_have_text(descending)
         expect(log.locator("th[aria-sort]")).to_have_count(1)
 
-    log.get_by_role("button", name="Show entry", exact=True).first.click()
+    log.locator("tbody tr").first.press("Enter")
     expect(page.locator("#selected-trade")).to_contain_text("Nov 28, 2025")
     page.locator("#scenario").select_option("next_session_open")
     expect(page.locator("#parameters")).not_to_contain_text("Entry 2")
     expect(sessions).to_have_text([last, first])
+
+
+def test_trade_log_sorts_rid_days_with_missing_last(page, replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.report_5m import write_report
+
+    _, _, config = replay_files
+    data = run(load_settings(config))
+    case = data["scenarios"][0]
+    reference = case["trades"][0]
+    case["trades"] = [{**reference, "daily_rid_days": days} for days in (10, None, 0, 2)]
+    case["trades"][1].pop("daily_rid_days")
+    output = tmp_path / "rid-days.html"
+    write_report(output, data)
+    page.goto(output.as_uri())
+    log = page.locator("#trades")
+    rid = log.get_by_role("button", name="Daily RID Days", exact=True)
+    values = log.locator("tbody td:nth-child(18)")
+    rid.click()
+    expect(values).to_have_text(["0", "2", "10", "—"])
+    rid.press("Enter")
+    expect(values).to_have_text(["10", "2", "0", "—"])
+    assert log.get_by_role("button", name="Show entry", exact=True).count() == 0
+    assert log.get_by_role("button", name="Show exit", exact=True).count() == 0
 
 
 @pytest.mark.parametrize("overnight", [False, True])
@@ -349,7 +373,7 @@ def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_
     expect(page.locator("#trades tbody td").nth(5)).to_have_text("101.00")
     signal = "Nov 28, 2025, 09:30" if overnight else "09:30"
     expect(page.locator("#trades tbody td").nth(2)).to_have_text(signal)
-    page.get_by_role("button", name="Show entry", exact=True).click()
+    page.locator("#trades tbody tr").click()
     expect(page.locator("#selected-trade")).to_contain_text("Entry 2")
 
 
@@ -420,6 +444,8 @@ def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_p
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
     rows, _ = entry4_daily_rows(friday.date)
     rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90, "close": 102, "lower": 100}
+    for row in rows.values():
+        row["volume"] = 100
     snapshot = json.loads(daily.read_bytes())
     daily.write_text(json.dumps({**snapshot, "bars": list(rows.values())}), encoding="utf-8")
     with store._connection(write=True) as db:
@@ -432,6 +458,8 @@ def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_p
     entry4 = next(case for case in data["scenarios"] if case["id"] == "entry4")
     assert [trade["entry_number"] for trade in entry4["trades"]] == [4]
     assert entry4["trades"][0]["prior_daily"]["date"] == str(friday.date)
+    readings = {bar["time"]: bar["rid_days"] for bar in data["daily_chart"]["bars"]}
+    assert entry4["trades"][0]["daily_rid_days"] == readings[str(friday.date)]
     output = tmp_path / "entry4.html"
     write_report(output, data)
     page.context.set_offline(True)
@@ -446,6 +474,7 @@ def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_p
         expect(page.locator("#execution")).to_contain_text("Entry 4 uses the first eligible bear starting at or after 09:35 ET")
     picker.select_option(label="Entry 4")
     expect(page.locator("#trades tbody td:first-child")).to_have_text("4")
+    expect(page.locator("#trades tbody td:nth-child(18)")).to_have_text(str(readings[str(friday.date)]))
     expect(page.locator("#ending-equity")).to_have_text(f"${entry4['stats']['ending_equity']:,.2f}")
     rules = page.locator("#execution")
     expect(rules).to_contain_text("fast EMA(2) to turn red to green")
@@ -494,8 +523,10 @@ def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files,
     page.locator("#scenario").select_option("next_session_open")
     assert page.locator("#trades tbody td").all_text_contents()[13:17] == ["+1", "1.25", "0.50", "1.75%"]
     two_before_entry, two_before_exit, _ = sessions(date(2025, 11, 25), friday)
-    for control, left, right in [("Show entry", two_before_entry, following[-2]), ("Show exit", two_before_exit, following[-1])]:
-        page.get_by_role("button", name=control).click()
+    row = page.locator("#trades tbody tr")
+    for control, left, right in [(row, two_before_entry, following[-2]),
+                                 (row.get_by_role("link"), two_before_exit, following[-1])]:
+        control.press("Enter")
         page.wait_for_function("""([from, to]) => {
             const range = spyPriceChart.timeScale().getVisibleRange();
             return range?.from === from && range?.to === to;
@@ -506,7 +537,7 @@ def test_trade_chart_shows_full_cached_window_outside_replay(page, replay_files,
     write_report(output, data, replace_existing=True)
     page.reload()
     page.locator("#scenario").select_option("next_session_open")
-    page.get_by_role("button", name="Show entry").click()
+    page.locator("#trades tbody tr").press("Enter")
     expect(page.locator("#selected-trade")).to_contain_text("1 of 2 prior, 20 of 20 following sessions")
 
 
@@ -555,7 +586,8 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     page.context.set_offline(True)
     page.goto(output.as_uri())
     assert page.evaluate("dailyDecodes === 0 && !reportCharts['daily-chart']")
-    page.get_by_role("button", name="Show exit", exact=True).click()
+    trade_row = page.locator("#trades tbody tr")
+    trade_row.get_by_role("link").press("Enter")
     page.get_by_role("button", name="1 day", exact=True).click()
     page.wait_for_function("""([from, to]) => ['daily-chart', 'daily-volatility-chart'].every(id => {
         const range = reportCharts[id]?.timeScale().getVisibleRange();
@@ -593,6 +625,10 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     assert page.evaluate("legendTime") == exit_session.close_utc - 300
     page.get_by_role("button", name="1 day", exact=True).click()
     assert page.evaluate("dailyDecodes") == 1
+    trade_row.locator("td").first.click()
+    expect(daily_details).to_contain_text("Entry (selected)")
+    trade_row.get_by_role("link").press("Enter")
+    expect(daily_details).to_contain_text("Exit (selected)")
     page.locator("#scenario").select_option(alternate["id"])
     expect(daily_details).to_be_hidden()
     assert page.evaluate("[...dailyTradeSeries].flatMap(line => line.markers())") == []
@@ -828,7 +864,7 @@ def test_report_exit3_stop_lines_log_and_open_position(page, replay_files, tmp_p
     expect(row).not_to_contain_text("2025-11-25")
     row.get_by_role("button", name="Show event").press("Enter")
     expect(page.locator("#chart-legend")).to_contain_text("Dec 1, 2025, 09:45")
-    page.get_by_role("button", name="Show exit").click()
+    page.locator("#trades tbody").get_by_role("link").click()
     expect(page.locator("#month")).to_have_value("2025-11")
     points = [{"time": trade["exit_time"], "value": trade["stop_adjustments"][-1]["new_stop"]}]
     assert points in page.evaluate("spyPriceLines")
@@ -863,7 +899,7 @@ def test_report_without_daily_payload_keeps_intraday_navigation(page, replay_fil
     exit_date = date.fromisoformat(trade["exit_date"])
     exit_session, = sessions(exit_date, exit_date)
     expected_fill = min(trade["exit_time"], exit_session.close_utc - 300)
-    page.get_by_role("button", name="Show exit", exact=True).first.click()
+    page.locator("#trades tbody").get_by_role("link").first.click()
     page.get_by_role("button", name="1 day", exact=True).click()
     expect(page.locator("#daily-availability")).to_contain_text("No daily candles available")
     details = page.locator("#daily-trade-details")
