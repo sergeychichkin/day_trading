@@ -19,6 +19,7 @@ enabled = true
 start_time = "14:30"
 ema_period = 20
 atr_sma_period = 60
+max_days_in_rid_range = 24
 entry_atr_buffer = 0.25
 next_day_entry = false
 
@@ -27,6 +28,7 @@ enabled = true
 start_time = "09:30"
 fast_ema_period = 20
 slow_ema_period = 50
+max_days_in_rid_range = 24
 entry_atr_buffer = 1.0
 next_day_entry = false
 

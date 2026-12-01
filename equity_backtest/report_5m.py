@@ -44,7 +44,7 @@ def write_report(path: Path, data: dict, *, replace_existing: bool = False) -> N
         "SCRIPT": (STATIC / "report-5m.js").read_text(encoding="utf-8-sig"),
         "PAYLOAD": _script_json({key: value for key, value in data.items() if key != "daily_chart"}),
         "DAILY_PAYLOAD": _script_json(data.get("daily_chart")),
-        "DAILY_MARKUP": daily_chart_markup("daily-"),
+        "DAILY_MARKUP": daily_chart_markup("daily-", show_rid_toggle=False),
         "DAILY_CSS": (DAILY_STATIC / "daily.css").read_text(encoding="utf-8-sig"),
         "DAILY_SCRIPT": (DAILY_STATIC / "daily-chart.js").read_text(encoding="utf-8-sig"),
     }

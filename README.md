@@ -145,13 +145,16 @@ columns. A close must be strictly more than one cent inside both bounds. A new
 range shows `0`, including resets at the 25-session limit or after a gap. An
 unavailable reference candle shows `—`.
 Use **1 day** in the trade chart to see the viewer's two daily panes, including
-RID and ATR/Close. The chart marks all executed entries (green) and exits (red)
-for the active scenario at their fill prices, including the entry of any open
-position. Arrows distinguish fills at the same price on the same candle. Fills
+RID and ATR/Close. The RID bands and legend reading are always enabled in the
+report. For the active scenario, green **Entry** labels appear below
+the daily candles. Red labels above them show the recorded exit reason, such as
+**Exit 4** or **Initial SL**. Dots show exact fill prices. Dashed red stop-loss
+lines track each trade's protective stop from entry through exit, or through the
+report mark for an open position. Fills
 without a daily candle remain accessible in **5 min**. A selected trade opens
 with its full holding period, 20 trading sessions before entry, and 40 after
-exit when available. The selected fill is highlighted and its trade's protective
-stop history is shown. Select **5 min** to return to the selected fill. Both
+exit when available. The selected fill and its stop line are highlighted.
+Select **5 min** to return to the selected fill. Both
 views work offline in the report. The daily chart
 uses `[chart].daily_ema_period` and `[chart].daily_atr_sma_period` with defaults
 of 50 and 60, respectively.

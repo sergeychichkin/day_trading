@@ -227,7 +227,7 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             minPoints: 3,
         };
         ridLines = ["rid_up", "rid_down"].flatMap(field => plotLine(priceChart, bars, field,
-            {color: cssColor("--rid-color"), visible: ridToggle.checked}, ridSegments));
+            {color: cssColor("--rid-color"), visible: ridToggle?.checked ?? true}, ridSegments));
         volatilityDates.setData(bars.map(({time}) => ({time})));
         plotLine(volatilityChart, bars, "atr_close_pct", {...volatilityOptions, color: cssColor("--atr-color")});
         plotLine(volatilityChart, bars, "atr_close_sma", {...volatilityOptions, color: cssColor("--atr-sma-color")});
@@ -269,20 +269,17 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             candles.setMarkers([]);
             return;
         }
-        const stops = new Map(tradeOverlay.stops.map(point => [point.date, point.stop]));
-        plotLine(priceChart, plottedBars.map(({time}) => ({time, stop: stops.get(time)})), "stop", {
-            color: "#f87171", lineStyle: LightweightCharts.LineStyle.Dashed,
-            lineType: LightweightCharts.LineType.WithSteps, pointMarkersVisible: true, pointMarkersRadius: 2,
-        }, {collection: tradeLines});
         const plottedDates = new Set(plottedBars.map(bar => bar.time));
+        for (const {points, selected} of tradeOverlay.stops) {
+            plotLine(priceChart, points.filter(point => plottedDates.has(point.time)), "stop", {
+                color: "#f87171", lineWidth: selected ? 3 : 1, lineStyle: LightweightCharts.LineStyle.Dashed,
+                lineType: LightweightCharts.LineType.WithSteps, pointMarkersVisible: true, pointMarkersRadius: 2,
+            }, {collection: tradeLines});
+        }
         const groups = new Map();
-        const fillsByPrice = new Map();
         const fills = tradeOverlay.fills.filter(fill => plottedDates.has(fill.date))
             .sort((a, b) => a.date.localeCompare(b.date));
         for (const fill of fills) {
-            const priceKey = `${fill.date}:${fill.price}`;
-            if (!fillsByPrice.has(priceKey)) fillsByPrice.set(priceKey, []);
-            fillsByPrice.get(priceKey).push(fill);
             const key = `${fill.side}:${fill.selected}`;
             if (!groups.has(key)) groups.set(key, []);
             const batches = groups.get(key);
@@ -294,12 +291,11 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             }
             batch.push(fill);
         }
-        // If price dots overlap, the candles stack a separate arrow for each fill.
-        const overlappingFills = [...fillsByPrice.values()].filter(fills => fills.length > 1).flat();
-        candles.setMarkers(overlappingFills.map(fill => {
+        // Candle markers stack on busy sessions while the dots show exact fill prices.
+        candles.setMarkers(fills.map(fill => {
             const entry = fill.side === "entry";
             return {time: fill.date, position: entry ? "belowBar" : "aboveBar",
-                shape: entry ? "arrowUp" : "arrowDown", color: entry ? green : red};
+                shape: entry ? "arrowUp" : "arrowDown", color: entry ? green : red, text: fill.label};
         }));
         for (const batches of groups.values()) {
             for (const batch of batches) {
@@ -308,9 +304,6 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
                 const line = priceChart.addLineSeries({...lineOptions, color, lineVisible: false,
                     pointMarkersVisible: true, pointMarkersRadius: selected ? 6 : 4});
                 line.setData(batch.map(fill => ({time: fill.date, value: fill.price})));
-                const labels = batch.filter(fill => fill.label).map(fill => ({time: fill.date, position: "aboveBar",
-                    shape: "circle", size: 0, color, text: fill.label}));
-                if (labels.length) line.setMarkers(labels);
                 tradeLines.push([priceChart, line]);
             }
         }
@@ -349,7 +342,7 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
 
     monthPicker.addEventListener("change", () => showMonth());
     contextButton.addEventListener("click", () => showMonth(!showingContext));
-    ridToggle.addEventListener("change", () => {
+    ridToggle?.addEventListener("change", () => {
         get("rid-reading").hidden = !ridToggle.checked;
         for (const line of ridLines) line.applyOptions({visible: ridToggle.checked});
     });

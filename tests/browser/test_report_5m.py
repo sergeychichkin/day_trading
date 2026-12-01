@@ -602,10 +602,10 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     expect(daily_details).to_contain_text("09:40")
     expect(daily_details).to_contain_text("40 of 40 after" if not short_cache else "missing")
     expect(daily_details).to_contain_text("Exit (selected)")
-    assert page.evaluate("""() => [...dailyTradeSeries].flatMap(line => line.markers())
-        .map(({time, text, position}) => ({time, text, position}))""") == [
-        {"time": trade["date"], "text": f"Entry {trade['entry_number']}", "position": "aboveBar"}
-    ]
+    expected_labels = [[trade["date"], f"Entry {trade['entry_number']}", "belowBar"]]
+    if not short_cache:
+        expected_labels.append([str(exit_day), "Same-day close", "aboveBar"])
+    assert page.evaluate("dailyCandles.markers().map(({time, text, position}) => [time, text, position])") == expected_labels
     if short_cache:
         expect(daily_details.locator("li").filter(has_text="Exit (selected)")).to_contain_text("Daily candle missing")
     else:
@@ -614,8 +614,13 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
         )
     assert page.evaluate("""day => [...dailyTradeSeries].filter(s => s.options().color === '#f87171')
         .flatMap(s => s.data()).filter(p => p.time === day).map(p => p.value)""", str(raise_day.date)) == [100]
-    page.get_by_role("checkbox", name="RID [LazyBear]").uncheck()
-    expect(page.locator("#daily-rid-reading")).to_be_hidden()
+    expect(page.locator("#daily-toggle-rid")).to_have_count(0)
+    expect(page.locator("#daily-rid-reading")).to_be_visible()
+    assert page.evaluate("""() => {
+        const color = getComputedStyle(document.documentElement).getPropertyValue("--rid-color").trim();
+        const bands = [...dailyTradeSeries].filter(series => series.options().color === color);
+        return bands.length >= 2 && bands.every(series => series.options().visible);
+    }""")
     page.evaluate("""([from, to]) => reportCharts['daily-volatility-chart'].timeScale()
         .setVisibleRange({from, to})""", [expected_before[-5], str(raise_day.date)])
     page.wait_for_function("""([from, to]) => {
@@ -633,7 +638,7 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     expect(daily_details).to_contain_text("Exit (selected)")
     page.locator("#scenario").select_option(alternate["id"])
     expect(daily_details).to_be_hidden()
-    assert page.evaluate("[...dailyTradeSeries].flatMap(line => line.markers())") == []
+    assert page.evaluate("dailyCandles.markers().map(({time, text, position}) => [time, text, position])") == expected_labels
 
 
 def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_path):
@@ -649,17 +654,19 @@ def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_pa
     payload = run(load_settings(config))
     scenario, alternate = payload["scenarios"]
     template = scenario["trades"][0]
-    tuesday, wednesday, friday, _ = sessions(date(2025, 11, 25), date(2025, 12, 1))
+    tuesday, wednesday, friday, monday = sessions(date(2025, 11, 25), date(2025, 12, 1))
 
     def closed(session, entry_price, exit_price):
         return {**template, "date": str(session.date), "exit_date": str(session.date),
                 "entry_time": session.open_utc + 600, "exit_time": session.open_utc + 900,
-                "entry_price": entry_price, "exit_price": exit_price}
+                "entry_price": entry_price, "exit_price": exit_price, "initial_stop": entry_price - 5}
 
     scenario["trades"] = [closed(tuesday, 103, 99), closed(wednesday, 104, 104), closed(friday, 105, 97)]
+    scenario["trades"][1].update(exit_reason="protective_stop", stop_source=4)
+    scenario["trades"][2].update(exit_reason="protective_stop", stop_source=None)
     scenario["open_position"] = {
         "entry_date": str(friday.date), "entry_time": friday.open_utc + 1200, "entry_price": 106,
-        "initial_stop": 96, "active_stop": 96, "mark_time": friday.close_utc, "mark_price": 105,
+        "initial_stop": 96, "active_stop": 96, "mark_time": monday.close_utc, "mark_price": 105,
         "shares": 10, "unrealized_pnl": -10, "stop_adjustments": [],
     }
     alternate["trades"] = [closed(wednesday, 107, 96)]
@@ -682,18 +689,40 @@ def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_pa
     details = page.locator("#daily-trade-details")
     expect(details).to_be_hidden()
     assert fills() == expected
-    assert page.evaluate("dailyCandles.markers().map(({time, position, shape}) => [time, position, shape])") == [
-        ["2025-11-26", "belowBar", "arrowUp"], ["2025-11-26", "aboveBar", "arrowDown"],
+    def labels():
+        return page.evaluate("dailyCandles.markers().map(({time, position, shape, text}) => [time, position, shape, text])")
+
+    wednesday_labels = [
+        ["2025-11-26", "belowBar", "arrowUp", "Entry 1"],
+        ["2025-11-26", "aboveBar", "arrowDown", "Exit 4"],
     ]
+    all_labels = [
+        *wednesday_labels, ["2025-11-28", "belowBar", "arrowUp", "Entry 1"],
+        ["2025-11-28", "aboveBar", "arrowDown", "Initial SL"],
+        ["2025-11-28", "belowBar", "arrowUp", "Entry 1"],
+    ]
+    def stop_lines():
+        return sorted(page.evaluate("""() => [...dailyTradeSeries]
+            .filter(series => series.options().color === '#f87171')
+            .map(series => series.data().map(({time, value}) => [time, value]))"""))
+
+    expected_stops = [[["2025-11-26", 99]], [["2025-11-28", 96], ["2025-12-01", 96]], [["2025-11-28", 100]]]
+    assert stop_lines() == expected_stops
+    assert labels() == all_labels
     page.locator("#trades tbody tr").filter(has_text="104.00").locator("td").first.click()
     expect(details).to_contain_text("Entry (selected)")
     expect(details).to_contain_text("Initial protective stop")
     expected[1][-1] = 6
     assert fills() == expected
+    assert labels() == all_labels
+    assert stop_lines() == expected_stops
     page.locator("#scenario").select_option(alternate["id"])
     expect(details).to_be_hidden()
     assert fills() == [["2025-11-26", 96, 4], ["2025-11-26", 107, 4]]
-    assert page.evaluate("dailyCandles.markers()") == []
+    assert labels() == [
+        wednesday_labels[0], ["2025-11-26", "aboveBar", "arrowDown", "Same-day close"],
+    ]
+    assert stop_lines() == [[["2025-11-26", 102]]]
 
 
 def test_report_handles_no_trades(page, replay_files, tmp_path):

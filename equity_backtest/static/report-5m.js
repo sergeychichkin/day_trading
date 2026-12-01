@@ -438,18 +438,43 @@ function initializeDailyChart() {
 
 function dailyTradeFills(trade, selectedExit = null) {
     const fills = [{date: trade.date ?? trade.entry_date, price: trade.entry_price, side: "entry",
-        selected: selectedExit === false, label: selectedExit === null ? undefined : entryLabel(trade)}];
+        selected: selectedExit === false, label: entryLabel(trade)}];
     if (trade.exit_date) {
-        fills.push({date: trade.exit_date, price: trade.exit_price, side: "exit", selected: selectedExit === true});
+        fills.push({date: trade.exit_date, price: trade.exit_price, side: "exit",
+            selected: selectedExit === true, label: exitName(trade) ?? "Exit"});
     }
     return fills;
 }
 
-function scenarioDailyFills(focusedTrade = null, focusedFills = []) {
+function dailyStopAdjustments(trade) {
+    return (trade.stop_adjustments ?? []).filter(item => item.effective_time <= (trade.exit_time ?? trade.mark_time))
+        .sort((a, b) => a.effective_time - b.effective_time);
+}
+
+function dailyTradeStops(trade) {
+    const first = trade.date ?? trade.entry_date;
+    const last = trade.exit_date ?? sessionDate(trade.mark_time);
+    const adjustments = dailyStopAdjustments(trade);
+    const points = [];
+    let stop = trade.initial_stop;
+    let next = 0;
+    for (const {time} of dailySnapshot.bars) {
+        if (time < first) continue;
+        if (time > last) break;
+        while (next < adjustments.length && sessionDate(adjustments[next].effective_time) <= time) {
+            stop = adjustments[next++].new_stop;
+        }
+        points.push({time, stop});
+    }
+    return points;
+}
+
+function drawDailyOverlay(focusedTrade = null, focusedFills = []) {
     const {trades, open_position: openPosition} = active;
-    return [...trades, openPosition].flatMap(trade => {
-        if (!trade) return [];
-        return trade === focusedTrade ? focusedFills : dailyTradeFills(trade);
+    const positions = openPosition ? [...trades, openPosition] : trades;
+    dailyChart.setTradeOverlay({
+        fills: positions.flatMap(trade => trade === focusedTrade ? focusedFills : dailyTradeFills(trade)),
+        stops: positions.map(trade => ({points: dailyTradeStops(trade), selected: trade === focusedTrade})),
     });
 }
 
@@ -462,23 +487,11 @@ function drawDailyTrade(trade, exit) {
     const following = trade.exit_date ? dates.filter(day => day > last).slice(0, 40) : [];
     const before = preceding.filter(day => dailyBarDates?.has(day)).length;
     const after = following.filter(day => dailyBarDates?.has(day)).length;
-    const adjustments = (trade.stop_adjustments ?? []).filter(item => item.effective_time <= (trade.exit_time ?? trade.mark_time))
-        .sort((a, b) => a.effective_time - b.effective_time);
+    const adjustments = dailyStopAdjustments(trade);
     const fills = dailyTradeFills(trade, exit);
-    const stops = [];
-    let stop = trade.initial_stop;
-    let next = 0;
-    let missing = 0;
-    for (const day of dates) {
-        if (day < first || day > last) continue;
-        while (next < adjustments.length && sessionDate(adjustments[next].effective_time) <= day) {
-            stop = adjustments[next++].new_stop;
-        }
-        if (dailyBarDates?.has(day)) stops.push({date: day, stop});
-        else missing++;
-    }
+    const missing = dates.filter(day => day >= first && day <= last && !dailyBarDates?.has(day)).length;
     if (dailyChart) {
-        dailyChart.setTradeOverlay({fills: scenarioDailyFills(trade, fills), stops});
+        drawDailyOverlay(trade, fills);
         dailyChart.showRange(preceding[0] ?? first, following.at(-1) ?? last, focus);
     }
     const details = get("daily-trade-details");
@@ -523,7 +536,7 @@ function drawDailySelection(focus = dailyChart?.getDate()) {
     get("daily-trade-details").hidden = true;
     if (!dailyChart) return;
     focus ??= scopedBars.get(legendTime)?.session.date ?? `${get("month").value}-01`;
-    dailyChart.setTradeOverlay({fills: scenarioDailyFills(), stops: []});
+    drawDailyOverlay();
     dailyChart.showMonth(focus.slice(0, 7), focus);
 }
 
