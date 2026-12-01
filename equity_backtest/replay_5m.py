@@ -68,6 +68,7 @@ class Entry3Settings:
     entry_atr_buffer: float = 0.25
     next_day_entry: bool = True
     start_time: time = time(9, 30)
+    max_days_in_rid_range: int = 24
 
 
 @dataclass(frozen=True)
@@ -86,6 +87,7 @@ class Entry4Settings:
     start_time: time | None = None
     entry_atr_buffer: float | None = None
     next_day_entry: bool | None = None
+    max_days_in_rid_range: int = 24
 
     def order_rules(self, defaults: Entry3Settings) -> Entry3Settings:
         return replace(

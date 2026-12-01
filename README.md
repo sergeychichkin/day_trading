@@ -64,11 +64,12 @@ enabled = true
 start_time = "09:30"
 ema_period = 20
 atr_sma_period = 60
+max_days_in_rid_range = 24
 entry_atr_buffer = 0.25
 next_day_entry = true
 ```
 
-1. Use the immediately preceding NYSE session. Its daily `100 × Wilder ATR(20) ÷ close` must be strictly below its SMA, which includes that session. The configurable close EMA must turn from red to green on that same session. Red is falling and green is rising. A flat EMA keeps its last color. Missing daily data resets indicator warmup, and the SMA must be positive.
+1. Use the immediately preceding NYSE session. Its daily `100 × Wilder ATR(20) ÷ close` must be strictly below its SMA, which includes that session. The configurable close EMA must turn from red to green on that same session. Red is falling and green is rising. A flat EMA keeps its last color. Missing daily data resets indicator warmup, and the SMA must be positive. Apply the daily RID limit to that same session.
 2. Wait for the first eligible regular five-minute candle with `close < open` that starts at or after `start_time` (default `09:30` New York time). Use a five-minute candle start from `09:30` through `15:55`. At the bear's close, calculate the buffer as `entry_atr_buffer ×` its five-minute Wilder ATR(20). Take the highest of today's regular-session high from the open through that bear plus the buffer, the preceding NYSE session's high from the daily cache plus the same buffer, and the preceding session's plotted Daily Upper as-is. Round the chosen price up to the tick and fix it as the buy stop. Allow one attempt per session.
 3. Use the lower of the order session's plotted Daily Lower and the preceding session's plotted Daily Upper. Round the selected level down to the tick and require a positive stop strictly below the entry trigger. Both levels must be valid. When verified five-minute opens are available, they must agree with the respective daily opens within 5%. An unavailable order-session Lower rejects the attempt. The audit identifies the qualifying daily close, volatility ratio, prior Daily Upper, and the level that set the stop.
 4. Use Entry 1's position sizing with the selected stop. Fix the stop and share count at submission. The order activates on the next eligible regular-session bar. With `next_day_entry = true` (the default), an unfilled order expires at 9:35 a.m. ET the next NYSE session. Set `next_day_entry = false` to expire it at today's regular-session close, including on early-close days. After a fill, the initial stop and enabled Exits 4 and 5 protect the position.
@@ -83,11 +84,19 @@ enabled = true
 start_time = "14:30"
 fast_ema_period = 20
 slow_ema_period = 50
+max_days_in_rid_range = 24
 entry_atr_buffer = 0.25
 next_day_entry = false
 ```
 
 Entry 4 uses the buy stop formula, protective stop, sizing and Exits 4 and 5 described for Entry 3. Set Entry 4’s start time, ATR buffer and order expiry with `start_time`, `entry_atr_buffer` and `next_day_entry` under `[entry4]`. Any omitted order setting uses the corresponding `[entry3]` setting, including when Entry 3 is disabled. When enabled, Entry 4 gets a standalone report view and participates in Combined. The order audit shows both prior daily EMA values.
+
+Set `max_days_in_rid_range` separately under `[entry3]` and `[entry4]`. Each
+uses the **Daily RID Days** reading on its completed daily signal candle,
+even when the order or fill happens later. A reading above the limit skips
+the signal. A reading equal to the limit passes, and a missing reading
+does not block the signal. The setting accepts nonnegative integers. The
+default of `24` passes every displayed RID count (`0`–`24`).
 
 All entries require a flat account with no working entry order to submit. When multiple entries qualify on the same bear candle, the first valid submission in entry-number order wins. A waiting entry can use a later eligible bear after an earlier order or position resolves. The candle that closes a position or rejects a working order is ineligible. The optional same-day-close and next-session-open comparisons use Entry 1 only.
 

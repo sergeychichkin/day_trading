@@ -440,6 +440,60 @@ def test_entry4_configuration_and_replay(runner, replay_files, entry3_enabled, o
     )
 
 
+@pytest.mark.parametrize("entry_number", [3, 4])
+def test_entry_rid_limit_uses_completed_signal_candle(runner, replay_files, entry_number):
+    store, daily, config = replay_files
+    friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))
+    make_rows = entry3_daily_rows if entry_number == 3 else entry4_daily_rows
+    rows, _ = make_rows(friday.date)
+    rows[str(monday.date)] = {"time": str(monday.date), "open": 104, "high": 110, "low": 90,
+                             "close": 110, "volume": 100, "lower": 100}
+    original_config = config.read_text()
+    entry_config = ("[entry3]\nenabled=true\nema_period=2\natr_sma_period=2\n" if entry_number == 3
+                    else "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n")
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET close=103 WHERE time=?", (monday.open_utc,))
+        db.execute("UPDATE bars SET high=112 WHERE time=?", (monday.open_utc + 1200,))
+
+    def replay(limit=None):
+        override = "" if limit is None else f"max_days_in_rid_range={limit}\n"
+        config.write_text(original_config + entry_config + override, encoding="utf-8")
+        daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
+        settings = replace(runner.load_settings(config), exit4=True, exit5=True)
+        data = runner.run(settings, monday.date, monday.date)
+        scenario = next(case for case in data["scenarios"] if case["id"] == f"entry{entry_number}")
+        return data, scenario
+
+    baseline, qualified = replay()
+    readings = {bar["time"]: bar["rid_days"] for bar in baseline["daily_chart"]["bars"]}
+    assert (readings[str(friday.date)], readings[str(monday.date)]) == (23, 0)
+    assert [event["action"] for event in qualified["events"]][:2] == ["signal", "submitted"]
+    _, blocked = replay(22)
+    assert blocked["events"] == []
+    assert replay(23)[1]["events"] == qualified["events"]
+    assert replay(24)[1]["events"] == qualified["events"]
+    del rows[str(friday.date)]["volume"]
+    assert replay(0)[1]["events"] == qualified["events"]
+
+
+@pytest.mark.parametrize("entry", ["entry3", "entry4"])
+@pytest.mark.parametrize("invalid", ["-1", "1.5", "true"])
+def test_entry_rid_limit_rejects_invalid_values(runner, replay_files, entry, invalid):
+    _, _, config = replay_files
+    config.write_text(config.read_text() + f"[{entry}]\nmax_days_in_rid_range={invalid}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"{entry}\.max_days_in_rid_range"):
+        runner.load_settings(config)
+
+
+def test_entry_rid_limits_have_independent_defaults(runner, replay_files):
+    _, _, config = replay_files
+    default = runner.load_settings(config)
+    assert (default.entry3.max_days_in_rid_range, default.entry4.max_days_in_rid_range) == (24, 24)
+    config.write_text(config.read_text() + "[entry3]\nmax_days_in_rid_range=0\n", encoding="utf-8")
+    customized = runner.load_settings(config)
+    assert (customized.entry3.max_days_in_rid_range, customized.entry4.max_days_in_rid_range) == (0, 24)
+
+
 def test_entry3_prior_at_publication_boundary(runner, replay_files):
     store, daily, config = replay_files
     friday, monday = sessions(date(2025, 11, 28), date(2025, 12, 1))

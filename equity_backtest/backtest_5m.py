@@ -164,6 +164,10 @@ def _days(value, key):
 
 def _parse_ema_entry_order_settings(values, name):
     _parse_entry_times(values, ("start_time",))
+    if "max_days_in_rid_range" in values:
+        limit = values["max_days_in_rid_range"]
+        if type(limit) is not int or limit < 0:
+            raise ValueError(f"{name}.max_days_in_rid_range must be a nonnegative integer.")
     for key in ("enabled", "next_day_entry"):
         if key in values and type(values[key]) is not bool:
             raise ValueError(f"{name}.{key} must be a boolean.")
@@ -808,6 +812,10 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                 else:
                     tail = candidate
                     days.append(tail)
+        daily_chart = daily_report_snapshot(daily, daily_cutoff, signal_days[0].date, days[-1].date,
+                                            ema_period=settings.chart.daily_ema_period,
+                                            atr_sma_period=settings.chart.daily_atr_sma_period)
+        rid_days_by_date = {bar["time"]: bar["rid_days"] for bar in daily_chart["bars"]}
         session_index = {session.date.isoformat(): i for i, session in enumerate(days)}
         bars = _verified_bars(db, days[0], ticker)
         for i, session in enumerate(days):
@@ -822,15 +830,17 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             if ema_entries:
                 stats = daily_stats.get(day) or {}
                 if any(f"entry{number}_signal_time" in stats for number in ema_entries):
+                    # A missing chart reading does not disqualify the signal.
+                    rid_days = rid_days_by_date.get(stats["date"], 0)
                     prior_row = daily[stats["date"]]
                     opening = prior_intraday_open if prior_intraday_open is not None else prior_row["open"]
                     prior_upper, _, _ = _levels(prior_row, opening)
                     if prior_upper is not None:
                         prior_high = float(prior_row["high"])
-                        if "entry3_signal_time" in stats:
+                        if "entry3_signal_time" in stats and rid_days <= settings.entry3.max_days_in_rid_range:
                             entry3_prior = Entry3Prior(stats["entry3_signal_time"], prior_upper,
                                                        stats["entry3_atr_close_ratio"], prior_high)
-                        if "entry4_signal_time" in stats:
+                        if "entry4_signal_time" in stats and rid_days <= settings.entry4.max_days_in_rid_range:
                             entry4_prior = Entry4Prior(stats["entry4_signal_time"], prior_upper, prior_high,
                                                        stats["entry4_fast_ema"], stats["entry4_slow_ema"])
                 prior_intraday_open = bars[0].open
@@ -950,10 +960,6 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         case["stats"] = _stats(case, initial)
     exit_only_bars = len(tail_bars) if tail_bars is not None else 0
     fingerprinted_bars = sum(item["bars"] for item in retained_inputs) + warmup_bars + signal_bars + exit_only_bars
-    daily_chart = daily_report_snapshot(daily, daily_cutoff, signal_days[0].date, days[-1].date,
-                                        ema_period=settings.chart.daily_ema_period,
-                                        atr_sma_period=settings.chart.daily_atr_sma_period)
-    rid_days_by_date = {bar["time"]: bar["rid_days"] for bar in daily_chart["bars"]}
     for case in cases:
         for trade in case["trades"]:
             reference = trade["prior_daily"]
