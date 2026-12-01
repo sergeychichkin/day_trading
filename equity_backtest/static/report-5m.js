@@ -109,7 +109,6 @@ let dailySnapshot;
 let dailyChart;
 let dailyBarDates;
 let selectedTrade = null;
-const emptyTradeOverlay = {fills: [], stops: []};
 
 intraday.subscribeClick(({hoveredObjectId}) => {
     const marker = tradeMarkers.get(hoveredObjectId);
@@ -437,6 +436,23 @@ function initializeDailyChart() {
     dailyChart = createDailyChart(host, dailySnapshot, {prefix: "daily-", initialMonth: false});
 }
 
+function dailyTradeFills(trade, selectedExit = null) {
+    const fills = [{date: trade.date ?? trade.entry_date, price: trade.entry_price, side: "entry",
+        selected: selectedExit === false, label: selectedExit === null ? undefined : entryLabel(trade)}];
+    if (trade.exit_date) {
+        fills.push({date: trade.exit_date, price: trade.exit_price, side: "exit", selected: selectedExit === true});
+    }
+    return fills;
+}
+
+function scenarioDailyFills(focusedTrade = null, focusedFills = []) {
+    const {trades, open_position: openPosition} = active;
+    return [...trades, openPosition].flatMap(trade => {
+        if (!trade) return [];
+        return trade === focusedTrade ? focusedFills : dailyTradeFills(trade);
+    });
+}
+
 function drawDailyTrade(trade, exit) {
     const first = trade.date ?? trade.entry_date;
     const last = trade.exit_date ?? sessionDate(trade.mark_time);
@@ -448,8 +464,7 @@ function drawDailyTrade(trade, exit) {
     const after = following.filter(day => dailyBarDates?.has(day)).length;
     const adjustments = (trade.stop_adjustments ?? []).filter(item => item.effective_time <= (trade.exit_time ?? trade.mark_time))
         .sort((a, b) => a.effective_time - b.effective_time);
-    const fills = [{date: first, price: trade.entry_price, side: "entry", selected: !exit, label: entryLabel(trade)}];
-    if (trade.exit_date) fills.push({date: last, price: trade.exit_price, side: "exit", selected: exit});
+    const fills = dailyTradeFills(trade, exit);
     const stops = [];
     let stop = trade.initial_stop;
     let next = 0;
@@ -463,7 +478,7 @@ function drawDailyTrade(trade, exit) {
         else missing++;
     }
     if (dailyChart) {
-        dailyChart.setTradeOverlay({fills, stops});
+        dailyChart.setTradeOverlay({fills: scenarioDailyFills(trade, fills), stops});
         dailyChart.showRange(preceding[0] ?? first, following.at(-1) ?? last, focus);
     }
     const details = get("daily-trade-details");
@@ -508,7 +523,7 @@ function drawDailySelection(focus = dailyChart?.getDate()) {
     get("daily-trade-details").hidden = true;
     if (!dailyChart) return;
     focus ??= scopedBars.get(legendTime)?.session.date ?? `${get("month").value}-01`;
-    dailyChart.setTradeOverlay(emptyTradeOverlay);
+    dailyChart.setTradeOverlay({fills: scenarioDailyFills(), stops: []});
     dailyChart.showMonth(focus.slice(0, 7), focus);
 }
 

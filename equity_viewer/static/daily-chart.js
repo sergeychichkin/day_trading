@@ -272,14 +272,33 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             lineType: LightweightCharts.LineType.WithSteps, pointMarkersVisible: true, pointMarkersRadius: 2,
         }, {collection: tradeLines});
         const plottedDates = new Set(plottedBars.map(bar => bar.time));
-        for (const fill of tradeOverlay.fills) {
-            if (!plottedDates.has(fill.date)) continue;
-            const line = priceChart.addLineSeries({...lineOptions, color: fill.side === "entry" ? green : red,
-                lineVisible: false, pointMarkersVisible: true, pointMarkersRadius: fill.selected ? 6 : 4});
-            line.setData([{time: fill.date, value: fill.price}]);
-            if (fill.label) line.setMarkers([{time: fill.date, position: "aboveBar", shape: "circle",
-                size: 0, color: line.options().color, text: fill.label}]);
-            tradeLines.push([priceChart, line]);
+        const groups = new Map();
+        const fills = tradeOverlay.fills.filter(fill => plottedDates.has(fill.date))
+            .sort((a, b) => a.date.localeCompare(b.date));
+        for (const fill of fills) {
+            const key = `${fill.side}:${fill.selected}`;
+            if (!groups.has(key)) groups.set(key, []);
+            const batches = groups.get(key);
+            // A series can hold only one point per date. Reuse it across sessions.
+            let batch = batches.find(points => points.at(-1).date !== fill.date);
+            if (!batch) {
+                batch = [];
+                batches.push(batch);
+            }
+            batch.push(fill);
+        }
+        for (const batches of groups.values()) {
+            for (const batch of batches) {
+                const {side, selected} = batch[0];
+                const color = side === "entry" ? green : red;
+                const line = priceChart.addLineSeries({...lineOptions, color, lineVisible: false,
+                    pointMarkersVisible: true, pointMarkersRadius: selected ? 6 : 4});
+                line.setData(batch.map(fill => ({time: fill.date, value: fill.price})));
+                const labels = batch.filter(fill => fill.label).map(fill => ({time: fill.date, position: "aboveBar",
+                    shape: "circle", size: 0, color, text: fill.label}));
+                if (labels.length) line.setMarkers(labels);
+                tradeLines.push([priceChart, line]);
+            }
         }
     }
 

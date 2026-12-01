@@ -634,6 +634,62 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     assert page.evaluate("[...dailyTradeSeries].flatMap(line => line.markers())") == []
 
 
+def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.history_5m import sessions
+    from equity_backtest.report_5m import write_report
+
+    _, daily, config = replay_files
+    snapshot = json.loads(daily.read_bytes())
+    for bar in snapshot["bars"][1:]:
+        bar["volume"] = 100
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    payload = run(load_settings(config))
+    scenario, alternate = payload["scenarios"]
+    template = scenario["trades"][0]
+    tuesday, wednesday, friday, _ = sessions(date(2025, 11, 25), date(2025, 12, 1))
+
+    def closed(session, entry_price, exit_price):
+        return {**template, "date": str(session.date), "exit_date": str(session.date),
+                "entry_time": session.open_utc + 600, "exit_time": session.open_utc + 900,
+                "entry_price": entry_price, "exit_price": exit_price}
+
+    scenario["trades"] = [closed(tuesday, 103, 99), closed(wednesday, 104, 98), closed(friday, 105, 97)]
+    scenario["open_position"] = {
+        "entry_date": str(friday.date), "entry_time": friday.open_utc + 1200, "entry_price": 106,
+        "initial_stop": 96, "active_stop": 96, "mark_time": friday.close_utc, "mark_price": 105,
+        "shares": 10, "unrealized_pnl": -10, "stop_adjustments": [],
+    }
+    alternate["trades"] = [closed(wednesday, 107, 96)]
+    alternate["trades"][0]["entry_time"] += 300
+    output = tmp_path / "daily-scenario-fills.html"
+    write_report(output, payload)
+    capture_price(page)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    page.locator("#month").select_option("2025-11")
+    page.get_by_role("button", name="1 day", exact=True).click()
+
+    def fills():
+        return sorted(page.evaluate("""() => [...dailyTradeSeries]
+            .filter(series => series.options().lineVisible === false && series.options().pointMarkersVisible)
+            .flatMap(series => series.data().map(point => [point.time, point.value, series.options().pointMarkersRadius]))"""))
+
+    expected = [["2025-11-26", 98, 4], ["2025-11-26", 104, 4], ["2025-11-28", 97, 4],
+                ["2025-11-28", 105, 4], ["2025-11-28", 106, 4]]
+    details = page.locator("#daily-trade-details")
+    expect(details).to_be_hidden()
+    assert fills() == expected
+    page.locator("#trades tbody tr").filter(has_text="104.00").locator("td").first.click()
+    expect(details).to_contain_text("Entry (selected)")
+    expect(details).to_contain_text("Initial protective stop")
+    expected[1][-1] = 6
+    assert fills() == expected
+    page.locator("#scenario").select_option(alternate["id"])
+    expect(details).to_be_hidden()
+    assert fills() == [["2025-11-26", 96, 4], ["2025-11-26", 107, 4]]
+
+
 def test_report_handles_no_trades(page, replay_files, tmp_path):
     from equity_backtest.backtest_5m import load_settings, run
     from equity_backtest.report_5m import write_report
