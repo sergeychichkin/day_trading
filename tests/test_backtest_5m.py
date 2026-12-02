@@ -688,8 +688,8 @@ def test_entry_rid_limit_uses_completed_signal_candle(runner, replay_files, entr
     assert replay(0)[1]["events"] == qualified["events"]
 
 
-@pytest.mark.parametrize("entry", ["entry3", "entry4"])
-@pytest.mark.parametrize("invalid", ["-1", "1.5", "true"])
+@pytest.mark.parametrize("entry", [f"entry{number}" for number in range(1, 6)])
+@pytest.mark.parametrize("invalid", ["-1", "1.5", "true", '"1"'])
 def test_entry_rid_limit_rejects_invalid_values(runner, replay_files, entry, invalid):
     _, _, config = replay_files
     config.write_text(config.read_text() + f"[{entry}]\nmax_days_in_rid_range={invalid}\n", encoding="utf-8")
@@ -697,13 +697,91 @@ def test_entry_rid_limit_rejects_invalid_values(runner, replay_files, entry, inv
         runner.load_settings(config)
 
 
-def test_entry_rid_limits_have_independent_defaults(runner, replay_files):
+@pytest.mark.parametrize("index", range(5))
+def test_entry_rid_limits_have_independent_defaults(runner, replay_files, index):
     _, _, config = replay_files
-    default = runner.load_settings(config)
-    assert (default.entry3.max_days_in_rid_range, default.entry4.max_days_in_rid_range) == (24, 24)
-    config.write_text(config.read_text() + "[entry3]\nmax_days_in_rid_range=0\n", encoding="utf-8")
-    customized = runner.load_settings(config)
-    assert (customized.entry3.max_days_in_rid_range, customized.entry4.max_days_in_rid_range) == (0, 24)
+    names = ("entry", "entry2", "entry3", "entry4", "entry5")
+
+    def limits():
+        settings = runner.load_settings(config)
+        return [getattr(settings, name).max_days_in_rid_range for name in names]
+
+    assert limits() == [24] * 5
+    config.write_text(config.read_text() + f"[entry{index + 1}]\nmax_days_in_rid_range=0\n", encoding="utf-8")
+    expected = [24] * 5
+    expected[index] = 0
+    assert limits() == expected
+
+
+@pytest.mark.parametrize("mode", ["managed", "legacy", "entry2"])
+def test_intraday_rid_limit_uses_previous_nyse_session(runner, replay_files, mode):
+    store, daily, config = replay_files
+    wednesday, friday, monday = sessions(date(2025, 11, 26), date(2025, 12, 1))
+    if mode == "entry2":
+        seed_entry2_daily_volume(daily, friday.date)
+        with store._connection(write=True) as db:
+            db.execute("UPDATE bars SET high=106,close=104,volume=100 WHERE time=?", (friday.open_utc + 3600,))
+            db.execute("UPDATE bars SET high=110,close=110 WHERE time=?", (friday.close_utc - 300,))
+            db.execute("UPDATE bars SET open=104,high=105,low=102,close=103 WHERE time=?", (monday.open_utc,))
+    snapshot = json.loads(daily.read_bytes())
+    for row in snapshot["bars"]:
+        if row["time"] >= str(wednesday.date):
+            row.setdefault("volume", 100)
+        if row["time"] in (str(wednesday.date), str(monday.date)):
+            row["close"] = row["high"]
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    original = config.read_text()
+    number = 2 if mode == "entry2" else 1
+
+    def replay(limit):
+        enabled = "enabled=true\n" if number == 2 else ""
+        config.write_text(original + f"[entry{number}]\n{enabled}max_days_in_rid_range={limit}\n", encoding="utf-8")
+        settings = replace(runner.load_settings(config), trailing_stop=mode != "legacy")
+        data = runner.run(settings, monday.date, monday.date)
+        scenario = data["scenarios"][0] if mode == "legacy" else combined_case(data)
+        submitted = any(event["action"] == "submitted" and event["entry_number"] == number
+                        for event in scenario["events"])
+        return data, submitted
+
+    data, submitted = replay(1)
+    readings = {bar["time"]: bar["rid_days"] for bar in data["daily_chart"]["bars"]}
+    assert (readings[str(friday.date)], readings[str(monday.date)]) == (1, 0)
+    assert submitted
+    assert not replay(0)[1]
+    if number == 1:
+        tuesday = next(row for row in snapshot["bars"] if row["time"] == "2025-11-25")
+        tuesday["volume"] = 100
+        next(row for row in snapshot["bars"] if row["time"] == str(wednesday.date))["close"] = 102
+        next(row for row in snapshot["bars"] if row["time"] == str(friday.date)).pop("volume")
+        daily.write_text(json.dumps(snapshot), encoding="utf-8")
+        data, submitted = replay(0)
+        readings = {bar["time"]: bar["rid_days"] for bar in data["daily_chart"]["bars"]}
+        assert readings[str(wednesday.date)] == 1 and str(friday.date) not in readings
+        assert submitted
+
+
+def test_entry5_rid_limit_uses_signal_close_and_does_not_recheck_fill(runner, entry5_replay_files):
+    store, daily, config = entry5_replay_files
+    signal, first_eligible, fill = sessions(date(2025, 11, 24), date(2025, 11, 26))
+    snapshot = json.loads(daily.read_bytes())
+    next(row for row in snapshot["bars"] if row["time"] == "2025-11-21").update(close=105, high=110)
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=120 WHERE time=?", (fill.open_utc + 1200,))
+    original = config.read_text()
+
+    def replay(limit):
+        config.write_text(original + f"max_days_in_rid_range={limit}\n", encoding="utf-8")
+        return runner.run(runner.load_settings(config), signal.date, fill.date)
+
+    data = replay(1)
+    readings = {bar["time"]: bar["rid_days"] for bar in data["daily_chart"]["bars"]}
+    assert [readings[day] for day in ("2025-11-21", str(signal.date), str(first_eligible.date))] == [0, 1, 2]
+    assert [(event["action"], event["time"]) for event in entry_activity(data, 5)["events"]][:4] == [
+        ("signal", signal.close_utc), ("submitted", signal.close_utc),
+        ("activated", first_eligible.open_utc), ("filled", fill.open_utc + 1200),
+    ]
+    assert not entry_activity(replay(0), 5)["events"]
 
 
 def test_entry3_prior_at_publication_boundary(runner, replay_files):

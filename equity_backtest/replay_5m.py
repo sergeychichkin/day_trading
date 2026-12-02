@@ -21,6 +21,7 @@ class EntrySettings:
     entry1_start_time: time = time(9, 30)
     entry1_end_time: time = time(9, 40)
     entry_atr_buffer: float = 0.25
+    max_days_in_rid_range: int = 24
 
 
 @dataclass(frozen=True)
@@ -30,6 +31,7 @@ class Entry2Settings:
     end_time: time = time(14, 30)
     min_volume_ratio: float = 5.0
     entry_atr_buffer: float = 0.25
+    max_days_in_rid_range: int = 24
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,7 @@ class Entry5Settings:
     ema_period: int = 50
     entry_atr_buffer: float = 0.25
     stop_lookback_days: int = 1
+    max_days_in_rid_range: int = 24
 
 
 @dataclass(frozen=True)

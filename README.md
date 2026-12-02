@@ -93,12 +93,17 @@ next_day_entry = false
 
 Entry 4 uses the buy stop formula, protective stop, sizing and Exits 4 and 5 described for Entry 3. Set Entry 4’s start time, ATR buffer and order expiry with `start_time`, `entry_atr_buffer` and `next_day_entry` under `[entry4]`. Any omitted order setting uses the corresponding `[entry3]` setting, including when Entry 3 is disabled. When enabled, Entry 4 participates in Combined. The order audit shows both prior daily EMA values.
 
-Set `max_days_in_rid_range` separately under `[entry3]` and `[entry4]`. Each
-uses the **Daily RID Days** reading on its completed daily signal candle,
-even when the order or fill happens later. A reading above the limit skips
-the signal. A reading equal to the limit passes, and a missing reading
-does not block the signal. The setting accepts nonnegative integers. The
-default of `24` passes every displayed RID count (`0`–`24`).
+### Daily RID limit for all entries
+
+Set `max_days_in_rid_range = 24` separately under each of `[entry1]` through
+`[entry5]`. Entries 1–4 check **Daily RID Days** from the immediately preceding
+completed NYSE session. Entry 5 checks the completed signal-day candle at the
+close. The limit applies when qualifying a new setup; pending orders are not
+rechecked on their fill day.
+
+The setting accepts nonnegative integers. A reading above the limit blocks
+the setup; equality passes, and a missing reading does not block it. The
+default of `24` passes every current RID reading (`0`–`24`).
 
 ### Entry 5
 

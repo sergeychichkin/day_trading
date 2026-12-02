@@ -130,6 +130,7 @@ def _validate_entry_window(start, end):
 
 def _settings_entry(values):
     _parse_entry_times(values, ("entry1_start_time", "entry1_end_time"))
+    _validate_rid_limit(values, "entry1")
     if "entry_atr_buffer" in values:
         values["entry_atr_buffer"] = _numeric(values["entry_atr_buffer"], "entry_atr_buffer")
         if values["entry_atr_buffer"] < 0:
@@ -141,6 +142,7 @@ def _settings_entry(values):
 
 def _settings_entry2(data):
     values = _table(data, "entry2", [field.name for field in fields(Entry2Settings)] + ["stop_atr_buffer"])
+    _validate_rid_limit(values, "entry2")
     if "stop_atr_buffer" in values:
         del values["stop_atr_buffer"]
         warnings.warn("entry2.stop_atr_buffer is ignored. Entry 2 uses the previous session's Daily Upper.",
@@ -164,12 +166,16 @@ def _days(value, key):
     return value
 
 
-def _parse_ema_entry_order_settings(values, name):
-    _parse_entry_times(values, ("start_time",))
+def _validate_rid_limit(values: dict, name: str) -> None:
     if "max_days_in_rid_range" in values:
         limit = values["max_days_in_rid_range"]
         if type(limit) is not int or limit < 0:
             raise ValueError(f"{name}.max_days_in_rid_range must be a nonnegative integer.")
+
+
+def _parse_ema_entry_order_settings(values, name):
+    _parse_entry_times(values, ("start_time",))
+    _validate_rid_limit(values, name)
     for key in ("enabled", "next_day_entry"):
         if key in values and type(values[key]) is not bool:
             raise ValueError(f"{name}.{key} must be a boolean.")
@@ -834,6 +840,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                                             ema_period=settings.chart.daily_ema_period,
                                             atr_sma_period=settings.chart.daily_atr_sma_period)
         rid_days_by_date = {bar["time"]: bar["rid_days"] for bar in daily_chart["bars"]}
+        session_dates = daily_chart["session_dates"]
+        previous_session = dict(zip(session_dates[1:], session_dates))
         session_index = {session.date.isoformat(): i for i, session in enumerate(days)}
         bars = _verified_bars(db, days[0], ticker)
         for i, session in enumerate(days):
@@ -843,6 +851,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             atrs = [atr.update(bar) for bar in bars]
             volume_averages = _volume_averages(bars, volumes)
             day = session.date.isoformat()
+            prior_rid_days = rid_days_by_date.get(previous_session.get(day), 0)
             entry2_prior = previous_entry2
             entry3_prior = entry4_prior = None
             if ema_entries:
@@ -892,7 +901,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                     if not case["equity"]:
                         _point(case["equity"], session.open_utc, equity)
                     trailing = mode == "trailing_stop"
-                    use_entry2 = 2 in case["entry_numbers"]
+                    use_entry2 = (2 in case["entry_numbers"]
+                                  and prior_rid_days <= settings.entry2.max_days_in_rid_range)
                     use_entry3 = 3 in case["entry_numbers"]
                     use_entry4 = 4 in case["entry_numbers"]
                     upcoming = following or candidate
@@ -912,9 +922,11 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         entry4_order_rules=entry4_order if use_entry4 else None,
                         entry4_prior=entry4_prior if use_entry4 else None,
                         blocked_through=blocked_through[case_id],
-                        entry1_enabled=1 in case["entry_numbers"],
+                        entry1_enabled=(1 in case["entry_numbers"]
+                                        and prior_rid_days <= settings.entry.max_days_in_rid_range),
                     )
                     if (5 in case["entry_numbers"] and day in entry5_signals
+                            and rid_days_by_date.get(day, 0) <= settings.entry5.max_days_in_rid_range
                             and result.position is None and result.pending_entry is None):
                         close_equity = equity + sum(trade.pnl for trade in result.completed_trades)
                         order, events, reason = prepare_entry5(
