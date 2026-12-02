@@ -42,6 +42,157 @@ def replay_files(tmp_path):
     return store, daily, config
 
 
+@pytest.fixture
+def entry5_replay_files(tmp_path):
+    store = FiveMinuteStore(tmp_path / "spy.db")
+    store.configure(756733, "shares")
+    first = date(2025, 11, 21)
+    monday = date(2025, 11, 24)
+    tuesday = date(2025, 12, 2)
+    for session in sessions(first, tuesday):
+        _, bars = tape(day=session.date)
+        store.record(session, "complete", bars)
+    store.set_target(tuesday)
+    with store._connection(write=True) as db:
+        db.execute("INSERT INTO metadata VALUES ('verified_contiguous_start', ?)", (str(first),))
+    daily_bars = []
+    for session in sessions(date(2025, 10, 1), tuesday):
+        row = {"time": str(session.date), "open": 100, "high": 105, "low": 95, "close": 100,
+               "volume": 100, "upper": 101, "lower": 95}
+        if session.date in (monday, date(2025, 11, 26)):
+            row.update(open=105, high=110, close=104)
+        daily_bars.append(row)
+    daily = tmp_path / "daily.json"
+    daily.write_text(json.dumps({**DAILY_ID, "bars": daily_bars}), encoding="utf-8")
+    config = tmp_path / "SPY.toml"
+    config.write_text('ticker="SPY"\nintraday_cache="spy.db"\ndaily_cache="daily.json"\n'
+                      '[exits]\nsame_day_close=false\ntrailing_stop=true\nexit5=true\n'
+                      '[entry5]\nenabled=true\nema_period=2\n', encoding="utf-8")
+    return store, daily, config
+
+
+@pytest.mark.parametrize(("case", "lookback", "expected"), [
+    ("bear", 1, 94), ("bear", 2, 90), ("equal", 1, None), ("doji", 1, None),
+    ("gap", 1, None), ("short", 1, None),
+])
+def test_entry5_daily_qualification(runner, case, lookback, expected):
+    day = date(2025, 11, 26)
+    history = sessions(date(2025, 10, 15), day)
+    rows = {str(session.date): {"open": 100, "high": 106, "low": 98, "close": 100} for session in history}
+    rows[str(history[-3].date)]["low"] = 90
+    rows[str(history[-2].date)]["low"] = 94
+    rows[str(day)].update(open=105, close=103, low=97)
+    if case == "equal":
+        rows[str(day)]["close"] = 100
+    elif case == "doji":
+        rows[str(day)]["open"] = 103
+    elif case == "gap":
+        del rows[str(history[-2].date)]
+    elif case == "short":
+        rows = {str(session.date): rows[str(session.date)] for session in history[-19:]}
+    settings = runner.Entry5Settings(enabled=True, ema_period=2, stop_lookback_days=lookback)
+    _, _, signals = runner._daily_context(rows, day, (), 0.01, entry5=settings)
+    assert (signals[str(day)].stop_low if str(day) in signals else None) == expected
+
+
+@pytest.mark.parametrize("invalid", ["enabled=1", "ema_period=0", "stop_lookback_days=true",
+                                    "stop_lookback_days=0", "entry_atr_buffer=-0.25"])
+def test_entry5_settings_validation(runner, replay_files, invalid):
+    _, _, config = replay_files
+    defaults = runner.load_settings(config).entry5
+    assert (defaults.enabled, defaults.ema_period, defaults.stop_lookback_days, defaults.entry_atr_buffer) == (
+        False, 50, 1, 0.25)
+    config.write_text(config.read_text() + f"[entry5]\n{invalid}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"entry5\."):
+        runner.load_settings(config)
+
+
+@pytest.mark.parametrize(("signal_day", "pending_cutoff", "expiry_day"), [
+    (date(2025, 11, 24), date(2025, 11, 26), date(2025, 11, 28)),
+    (date(2025, 11, 26), date(2025, 12, 1), date(2025, 12, 2)),
+])
+def test_entry5_order_lifecycle_in_runner(runner, entry5_replay_files, signal_day, pending_cutoff, expiry_day):
+    store, _, config = entry5_replay_files
+    signal, first, _, expiry = sessions(signal_day, expiry_day)
+    settings = replace(runner.load_settings(config), exit5=True)
+
+    def entry5_at(end):
+        return next(case for case in runner.run(settings, signal_day, end)["scenarios"] if case["id"] == "entry5")
+
+    signal_only = entry5_at(signal_day)
+    assert signal_only["pending_entry"]["expiry_time"] == expiry.close_utc
+    assert [(event["action"], event["time"]) for event in signal_only["events"]] == [
+        ("signal", signal.close_utc), ("submitted", signal.close_utc),
+    ]
+    pending = entry5_at(pending_cutoff)
+    assert pending["pending_entry"]["trigger"] == signal_only["pending_entry"]["trigger"]
+    assert [(event["action"], event["time"]) for event in pending["events"]] == [
+        ("signal", signal.close_utc), ("submitted", signal.close_utc), ("activated", first.open_utc),
+    ]
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=120 WHERE time=?", (expiry.open_utc + 1200,))
+        db.execute("UPDATE bars SET low=90 WHERE time=?", (expiry.open_utc + 1500,))
+    executed = entry5_at(expiry_day)
+    trade, = executed["trades"]
+    assert (trade["entry_number"], trade["signal_date"], trade["date"], trade["prior_daily"]["date"]) == (
+        5, str(signal_day), str(expiry_day), str(signal_day))
+    assert [event["action"] for event in executed["events"]] == ["signal", "submitted", "activated", "filled", "closed"]
+    assert {event["order_id"] for event in executed["events"] if "order_id" in event} == {signal.close_utc}
+
+
+@pytest.mark.parametrize("status", ["pending", "open", "closed"])
+def test_entry5_combined_respects_flat_account_and_active_orders(runner, entry5_replay_files, status):
+    store, daily, config = entry5_replay_files
+    day = date(2025, 11, 24)
+    session, = sessions(day, day)
+    snapshot = json.loads(daily.read_bytes())
+    next(row for row in snapshot["bars"] if row["time"] == str(day)).update(open=101, close=100.5)
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    with store._connection(write=True) as db:
+        if status != "pending":
+            db.execute("UPDATE bars SET high=110 WHERE time=?", (session.open_utc + 1200,))
+        if status == "closed":
+            db.execute("UPDATE bars SET open=94,low=90 WHERE time=?", (session.open_utc + 1500,))
+    report = runner.run(runner.load_settings(config), day, day)
+    combined = next(case for case in report["scenarios"] if case["id"] == "trailing_stop")
+    submissions = [event for event in combined["events"] if event["action"] == "submitted"]
+    assert [event["entry_number"] for event in submissions] == ([1, 5] if status == "closed" else [1]), combined["events"]
+    if status == "open":
+        assert combined["open_position"]["entry_number"] == 1
+    elif status == "pending":
+        assert combined["pending_entry"]["entry_number"] == 1
+    else:
+        trade, = combined["trades"]
+        order = submissions[-1]
+        expected = int(trade["equity_after"] * .01 / (order["trigger"] - order["stop"]))
+        assert trade["pnl"] < 0 and order["shares"] == expected
+
+
+def test_entry5_can_submit_again_after_the_original_expires(runner, entry5_replay_files):
+    _, daily, config = entry5_replay_files
+    start, end = date(2025, 11, 24), date(2025, 11, 28)
+    _, _, _, friday = sessions(start, end)
+    snapshot = json.loads(daily.read_bytes())
+    next(row for row in snapshot["bars"] if row["time"] == str(end)).update(open=105, close=104)
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    case = next(case for case in runner.run(runner.load_settings(config), start, end)["scenarios"]
+                if case["id"] == "entry5")
+    assert [event["action"] for event in case["events"] if event["time"] == friday.close_utc] == [
+        "expired", "signal", "submitted",
+    ]
+    assert case["pending_entry"]["expiry_time"] > friday.close_utc
+
+
+def test_entry5_enabled_runs_with_only_legacy_exit_selected(runner, entry5_replay_files):
+    _, _, config = entry5_replay_files
+    settings = replace(runner.load_settings(config), same_day_close=True, trailing_stop=False, exit5=False)
+    day = date(2025, 11, 24)
+    cases = {case["id"]: case for case in runner.run(settings, day, day)["scenarios"]}
+    assert cases["same_day_close"]["entry_numbers"] == [1]
+    assert cases["trailing_stop"]["entry_numbers"] == [1, 5]
+    assert cases["entry5"]["pending_entry"]["entry_number"] == 5
+
+
 def test_report_daily_chart_matches_viewer_and_is_embedded_separately(runner, replay_files, tmp_path):
     from equity_backtest.report_5m import write_report
     from equity_viewer.daily import load_snapshot
@@ -296,13 +447,13 @@ def test_entry3_daily_qualification(runner, condition, qualifies):
             row.update(open=100, high=100, low=100, close=100)
     settings = runner.Entry3Settings(enabled=True, ema_period=2, atr_sma_period=period)
     rows[str(today)] = {"open": 90, "high": 200, "low": 50, "close": 70}
-    stats, _ = runner._daily_context(rows, today, (), 0.01, entry3=settings)
+    stats, _, _ = runner._daily_context(rows, today, (), 0.01, entry3=settings)
     ratio = stats[str(today)].get("entry3_atr_close_ratio")
     assert (ratio is not None) is qualifies
     if qualifies:
         assert ratio < 1
     rows[str(today)]["close"] = 195
-    changed, _ = runner._daily_context(rows, today, (), 0.01, entry3=settings)
+    changed, _, _ = runner._daily_context(rows, today, (), 0.01, entry3=settings)
     assert changed[str(today)] == stats[str(today)]
 
 
@@ -339,8 +490,8 @@ def test_entry4_daily_qualification(runner, condition, qualifies):
     rows[str(today)] = {"open": 100, "high": 110, "low": 90, "close": 109}
     entry3 = runner.Entry3Settings(enabled=True, ema_period=4, atr_sma_period=2)
     entry4 = runner.Entry4Settings(enabled=True, fast_ema_period=2, slow_ema_period=slow_period)
-    baseline, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3)
-    stats, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3, entry4=entry4)
+    baseline, _, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3)
+    stats, _, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3, entry4=entry4)
     facts = stats[str(today)]
     assert ("entry4_signal_time" in facts) is qualifies
     if qualifies:
@@ -348,7 +499,7 @@ def test_entry4_daily_qualification(runner, condition, qualifies):
         assert facts["entry4_slow_ema"] == pytest.approx(103.325)
     assert {key: value for key, value in facts.items() if not key.startswith("entry4_")} == baseline[str(today)]
     rows[str(today)]["close"] = 91
-    changed, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3, entry4=entry4)
+    changed, _, _ = runner._daily_context(rows, today, (), 0.01, entry3=entry3, entry4=entry4)
     assert changed[str(today)] == facts
 
 
@@ -381,7 +532,7 @@ def test_entry4_treats_equal_emas_with_different_periods_as_equal(runner):
     rows = {str(session.date): {"open": 10, "high": 11, "low": 9, "close": close}
             for session, close in zip(history, (9.95, 10.03, 9.96, 10.00), strict=True)}
     settings = runner.Entry4Settings(enabled=True, fast_ema_period=2, slow_ema_period=3)
-    stats, _ = runner._daily_context(rows, today, (), 0.01, entry4=settings)
+    stats, _, _ = runner._daily_context(rows, today, (), 0.01, entry4=settings)
     assert "entry4_signal_time" not in stats[str(today)]  # Both EMAs equal 9.99 after the fast EMA turns up.
 
 
@@ -969,7 +1120,7 @@ def test_daily_stop_candidates_use_completed_trigger_day_and_do_not_repeat(runne
     end = date(2025, 12, 3)
     cfg = runner.load_settings(config)
     rules = ((4, runner.DailyStopSettings()), (5, runner.DailyStopSettings(2, 0)))
-    _, opening = runner._daily_context(daily, end, rules, cfg.account.tick_size)
+    _, opening, _ = runner._daily_context(daily, end, rules, cfg.account.tick_size)
     assert opening["2025-11-28"] == opening["2025-12-02"] == ()
     fourth, fifth = opening["2025-12-01"]
     friday = sessions(date(2025, 11, 28), date(2025, 11, 28))[0]

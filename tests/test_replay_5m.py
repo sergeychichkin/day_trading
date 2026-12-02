@@ -29,7 +29,54 @@ def simulate(replay, overrides=None, *, entry=None, account=None, mode="same_day
     session, bars = tape(overrides, day)
     return replay.replay_day(session, bars, [2] * len(bars), 101, 100000,
                              entry or replay.EntrySettings(), account or replay.AccountSettings(), mode,
-                             next_open=next_open, session_lower=session_lower)
+                              next_open=next_open, session_lower=session_lower)
+
+
+@pytest.mark.parametrize("fill", [False, True])
+def test_entry5_carries_unchanged_until_fill_or_expiry(replay, fill):
+    monday, tuesday, wednesday, friday = sessions(date(2025, 11, 24), date(2025, 11, 28))
+    order = replay.PendingEntry(monday.close_utc, monday.close_utc - 300, 105, 97, 100, 100000,
+                                tuesday.open_utc, friday.close_utc, 5)
+    events = []
+    for session in (tuesday, wednesday, friday):
+        overrides = {41: (104, 105, 103, 104)} if session == friday and fill else {}
+        _, bars = tape(overrides, day=session.date)
+        outcome = replay.replay_day(session, bars, [2] * len(bars), None, 100000,
+                                    replay.EntrySettings(), replay.AccountSettings(), "trailing_stop",
+                                    session_lower=None, pending_entry=order, entry1_enabled=False)
+        events.extend(outcome.events)
+        if session != friday:
+            assert outcome.pending_entry == order
+    assert outcome.pending_entry is None
+    assert [event.action for event in events] == ["activated", "filled" if fill else "expired"]
+    assert (events[0].time, events[-1].time) == (tuesday.open_utc, friday.close_utc - (300 if fill else 0))
+    assert all((event.trigger, event.stop, event.shares, event.order_id) ==
+               (105, 97, 100, monday.close_utc) for event in events)
+
+
+def test_prepare_entry5_rounds_and_sizes_daily_order(replay):
+    signal, first, _, last = sessions(date(2025, 11, 24), date(2025, 11, 28))
+    daily = replay.Entry5Signal(high=105, atr=2.02, stop_low=99.999)
+    settings, account = replay.Entry5Settings(), replay.AccountSettings()
+    order, events, reason = replay.prepare_entry5(daily, signal, first.open_utc, last.close_utc,
+                                                   settings, 100000, account)
+    assert reason is None
+    assert (order.trigger, order.stop, order.shares, order.entry_number) == (105.51, 99.99, 181, 5)
+    assert [(event.action, event.time) for event in events] == [
+        ("signal", signal.close_utc), ("submitted", signal.close_utc),
+    ]
+    order, events, reason = replay.prepare_entry5(daily, signal, first.open_utc, last.close_utc,
+                                                   settings, 1, account)
+    assert order is None and reason == "cash_unavailable"
+    assert events[-1].action == "rejected"
+    order, events, reason = replay.prepare_entry5(daily, signal, first.open_utc, last.close_utc,
+                                                   replace(settings, entry_atr_buffer=1e308), 100000, account)
+    assert order is None and reason == "invalid_trigger"
+    assert events[-1].action == "rejected"
+    just_above_tick = replay.Entry5Signal(high=105.000000000002, atr=2.02, stop_low=99)
+    order, _, _ = replay.prepare_entry5(just_above_tick, signal, first.open_utc, last.close_utc,
+                                        replace(settings, entry_atr_buffer=0), 100000, account)
+    assert order.trigger == 105.01
 
 
 def test_first_bull_and_first_later_bear_own_the_only_setup(replay):
@@ -621,6 +668,17 @@ def test_exit3_ignores_first_three_bars_and_raises_once(replay):
     adjustment, = trade.stop_adjustments
     assert (adjustment.candle_time, adjustment.effective_time) == (session.open_utc + 1200, session.open_utc + 1500)
     assert trade.exit_price == 101.49 and trade.stop_source == adjustment.source == 3
+
+
+@pytest.mark.parametrize("source", [4, 5])
+def test_entry5_uses_daily_stop_sources_but_not_exit3(replay, source):
+    monday = date(2025, 12, 1)
+    held = replace(entered_wednesday(replay), entry_number=5)
+    result = trail(replay, {0: (100, 101, 99, 100), 3: (103, 104, 102, 104), 4: (104, 105, 103, 105)},
+                   day=monday, position=held, upper=None, holding_day=3, lowers=(110, 111),
+                   opening_stop_candidates=(replay.StopCandidate(source, 1, 98.25),))
+    assert result.position.active_stop == 98.25
+    assert [adjustment.source for adjustment in result.position.stop_adjustments] == [source]
 
 
 @pytest.mark.parametrize(("day", "last_day", "queues"), [(8, 9, True), (9, 9, False), (10, 9, False), (3, 4, True)])

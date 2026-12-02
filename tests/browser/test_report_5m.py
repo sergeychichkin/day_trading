@@ -4,7 +4,9 @@ from datetime import date
 import pytest
 from playwright.sync_api import expect
 
-from tests.test_backtest_5m import entry3_daily_rows, entry4_daily_rows, replay_files, seed_entry2_daily_volume
+from tests.test_backtest_5m import (
+    entry3_daily_rows, entry4_daily_rows, entry5_replay_files, replay_files, seed_entry2_daily_volume,
+)
 
 
 def capture_price(page):
@@ -639,6 +641,43 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     page.locator("#scenario").select_option(alternate["id"])
     expect(daily_details).to_be_hidden()
     assert page.evaluate("dailyCandles.markers().map(({time, text, position}) => [time, text, position])") == expected_labels
+
+
+def test_entry5_report_shows_daily_order_rule_and_chart(page, entry5_replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.history_5m import sessions
+    from equity_backtest.report_5m import write_report
+
+    store, _, config = entry5_replay_files
+    start, end = date(2025, 11, 24), date(2025, 11, 28)
+    signal, _, _, expiry = sessions(start, end)
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=120 WHERE time=?", (expiry.open_utc + 1200,))
+        db.execute("UPDATE bars SET low=90 WHERE time=?", (expiry.open_utc + 1500,))
+    output = tmp_path / "entry5.html"
+    write_report(output, run(load_settings(config), start, end))
+    capture_price(page)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    picker = page.get_by_role("combobox", name="Entry", exact=True)
+    expect(picker.locator("option")).to_have_text(["Entry 1", "Entry 5", "Combined"])
+    picker.select_option(label="Entry 5")
+    execution = page.locator("#execution")
+    expect(execution).to_contain_text("daily Wilder ATR(20)")
+    expect(execution).to_contain_text("third following NYSE session")
+    expect(execution).not_to_contain_text("Exit 3")
+    expect(execution).not_to_contain_text("09:35")
+    order = page.locator("#orders tbody tr").filter(has_text="Daily buy stop")
+    expect(order).to_contain_text("Nov 25, 2025, 09:30")
+    expect(order).to_contain_text("Nov 28, 2025, 13:00")
+    order.get_by_role("button", name="Show event").click()
+    assert page.evaluate("legendTime") == signal.close_utc - 300
+    page.get_by_role("button", name="1 day", exact=True).click()
+    assert page.evaluate("dailyCandles.markers().map(marker => [marker.time, marker.text])") == [
+        ["2025-11-28", "Entry 5"], ["2025-11-28", "Initial SL"],
+    ]
+    assert page.evaluate("""() => [...dailyTradeSeries].some(series =>
+        series.options().color === '#f87171' && series.data().some(point => point.time === '2025-11-28'))""")
 
 
 def test_report_daily_shows_all_active_scenario_fills(page, replay_files, tmp_path):

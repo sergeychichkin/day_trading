@@ -12,7 +12,7 @@ import sys
 import tomllib
 import warnings
 from collections import Counter, deque
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -23,7 +23,8 @@ from equity_viewer.report_data import daily_report_snapshot
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
 from .replay_5m import (
-    AccountSettings, Entry2Settings, Entry3Prior, Entry3Settings, Entry4Prior, Entry4Settings, EntrySettings, StopCandidate,
+    AccountSettings, Entry2Settings, Entry3Prior, Entry3Settings, Entry4Prior, Entry4Settings,
+    Entry5Settings, Entry5Signal, EntrySettings, StopCandidate, prepare_entry5,
     qualify_entry2_prior, replay_day, session_vwap_totals,
 )
 from .report_5m import _validate_windows_output_name
@@ -72,6 +73,7 @@ class BacktestSettings:
     entry2: Entry2Settings = Entry2Settings()
     entry3: Entry3Settings = Entry3Settings()
     entry4: Entry4Settings = Entry4Settings()
+    entry5: Entry5Settings = Entry5Settings()
 
     @property
     def managed_entry2(self) -> bool:
@@ -87,7 +89,7 @@ class BacktestSettings:
 
     @property
     def managed_entries(self) -> list[int]:
-        enabled = ((2, self.managed_entry2), (3, self.managed_entry3), (4, self.managed_entry4))
+        enabled = ((2, self.managed_entry2), (3, self.managed_entry3), (4, self.managed_entry4), (5, self.entry5.enabled))
         return [1] + [number for number, active in enabled if active]
 
 
@@ -198,6 +200,15 @@ def _settings_entry4(data):
     return Entry4Settings(**values)
 
 
+def _settings_entry5(data):
+    values = _table(data, "entry5", [field.name for field in fields(Entry5Settings)])
+    _parse_ema_entry_order_settings(values, "entry5")
+    for key in ("ema_period", "stop_lookback_days"):
+        if key in values:
+            values[key] = _days(values[key], f"entry5.{key}")
+    return Entry5Settings(**values)
+
+
 def _daily_stop_settings(data, name):
     values = _table(data, name, ["lookback", "atr_multiplier"])
     lookback = _days(values.get("lookback", 4), f"{name}.lookback")
@@ -227,7 +238,7 @@ def load_settings(path: Path) -> BacktestSettings:
     with path.open("rb") as file:
         data = tomllib.load(file, parse_float=Decimal)
     if set(data) - {"ticker", "contract_id", "intraday_cache", "daily_cache", "entry1", "account", "exits", "chart",
-                    "entry2", "entry3", "entry4", "exit3", "exit4", "exit5"}:
+                    "entry2", "entry3", "entry4", "entry5", "exit3", "exit4", "exit5"}:
         raise ValueError("Five-minute settings contain an unknown top-level key.")
     ticker = _ticker(data.get("ticker"))
     contract_id = _contract_id(ticker, data.get("contract_id"))
@@ -273,6 +284,7 @@ def load_settings(path: Path) -> BacktestSettings:
     exit3 = _table(data, "exit3", ["max_holding_days"])
     return BacktestSettings(ticker, *inputs, entry, account, chart=ChartSettings(**chart), contract_id=contract_id,
                             entry2=_settings_entry2(data), entry3=_settings_entry3(data), entry4=_settings_entry4(data),
+                            entry5=_settings_entry5(data),
                             exit3_max_holding_days=_days(exit3.get("max_holding_days", 9), "exit3.max_holding_days"),
                             exit4_settings=_daily_stop_settings(data, "exit4"),
                             exit5_settings=_daily_stop_settings(data, "exit5"), **exits)
@@ -378,16 +390,18 @@ class _ExactDailyEMA:
 
 
 def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | None = None,
-                   entry4: Entry4Settings | None = None):
+                   entry4: Entry4Settings | None = None, entry5: Entry5Settings | None = None):
     if not daily:
-        return {}, {}
+        return {}, {}, {}
     calendar = sessions(date.fromisoformat(min(daily)), end)
     stats = {}
     opening_stops = {}
+    entry5_signals = {}
     atr = WilderATR(20)
     volumes = deque(maxlen=20)
     entry3 = entry3 if entry3 and entry3.enabled else None
     entry4 = entry4 if entry4 and entry4.enabled else None
+    entry5 = entry5 if entry5 and entry5.enabled else None
     atr_percentages = deque(maxlen=min(entry3.atr_sma_period, len(calendar)) if entry3 else 0)
     ema3 = _DailyEMA(entry3.ema_period) if entry3 else None
     entry4_emas = {}
@@ -397,7 +411,10 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
                        for period in (entry4.fast_ema_period, entry4.slow_ema_period)}
     streak = 0
     bear_streak = 0
-    lows = deque(maxlen=min(len(calendar), max((rule.lookback for _, rule in rules), default=0)))
+    ema5 = _ExactDailyEMA(entry5.ema_period) if entry5 else None
+    entry5_lookback = entry5.stop_lookback_days + 1 if entry5 else 0
+    stop_lookback = max((rule.lookback for _, rule in rules), default=0)
+    lows = deque(maxlen=min(len(calendar), max(entry5_lookback, stop_lookback)))
     tick = Fraction(str(tick_size))
     previous = None
     proposals = ()
@@ -414,6 +431,8 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
             atr_percentages.clear()
             if ema3:
                 ema3.reset()
+            if ema5:
+                ema5.reset()
             for ema in entry4_emas.values():
                 ema.reset()
             streak = 0
@@ -449,6 +468,13 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
         atr_close_pct = 100 * (atr_value / close) if atr_value is not None else None
         bear_streak = bear_streak + 1 if close < opening else 0
         lows.append(low)
+        if ema5:
+            exact_close = Fraction(str(row["close"]))
+            ema5.update(exact_close)
+            if close < opening and atr_value is not None and len(lows) >= entry5_lookback:
+                ema = ema5.value
+                if ema is not None and exact_close > ema:
+                    entry5_signals[day] = Entry5Signal(high, atr_value, min(list(lows)[-entry5_lookback:]))
         if atr_value is not None and (bear_streak == 3 or ema_flip):
             triggered = {4: bear_streak == 3, 5: ema_flip}
             candidates = []
@@ -486,7 +512,7 @@ def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | Non
                 if slow is not None and fast > slow:
                     previous.update(entry4_signal_time=session.close_utc,
                                     entry4_fast_ema=float(fast), entry4_slow_ema=float(slow))
-    return stats, opening_stops
+    return stats, opening_stops, entry5_signals
 
 
 def _opening_matches(daily_open, opening):
@@ -661,7 +687,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
     daily_rules = tuple((source, rule) for source, enabled, rule in (
         (4, settings.exit4, settings.exit4_settings), (5, settings.exit5, settings.exit5_settings),
     ) if enabled)
-    if settings.trailing_stop or daily_rules:
+    if settings.trailing_stop or daily_rules or settings.entry5.enabled:
         labels["trailing_stop"] = "Exits 3–5 · Shared stop" if settings.trailing_stop and len(daily_rules) == 2 else "Managed stop"
     if not labels:
         raise ValueError("Enable at least one exit.")
@@ -724,10 +750,13 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             raise ValueError("No NYSE signal sessions in the selected date range.")
         days = [session for session in calendar if session.date <= signal_days[-1].date]
         signal_end = signal_days[-1].date
-        daily_stats, opening_stops = _daily_context(
+        entry5_calendar = (calendar + sessions(last + timedelta(days=1), last + timedelta(days=14))
+                           if settings.entry5.enabled else [])
+        daily_stats, opening_stops, entry5_signals = _daily_context(
             daily, signal_end, daily_rules, settings.account.tick_size,
             entry3=settings.entry3 if settings.managed_entry3 else None,
             entry4=settings.entry4 if settings.managed_entry4 else None,
+            entry5=settings.entry5,
         )
 
         def entry2_qualification(day, following, bars, averages):
@@ -896,6 +925,15 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         blocked_through=blocked_through[case_id],
                         entry1_enabled=1 in case["entry_numbers"],
                     )
+                    if (5 in case["entry_numbers"] and day in entry5_signals
+                            and result.position is None and result.pending_entry is None):
+                        close_equity = equity + sum(trade.pnl for trade in result.completed_trades)
+                        order, events, reason = prepare_entry5(
+                            entry5_signals[day], session, entry5_calendar[i + 1].open_utc,
+                            entry5_calendar[i + 3].close_utc, settings.entry5, close_equity, settings.account,
+                        )
+                        skips = {**result.skip_reasons, 5: reason} if reason else result.skip_reasons
+                        result = replace(result, pending_entry=order, events=result.events + events, skip_reasons=skips)
                     pending_entries[case_id] = result.pending_entry
                     positions[case_id] = result.position
                     if session.date == signal_end:
@@ -914,6 +952,9 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                             case["skips_by_entry"][str(number)][reason] += 1
                     for event in result.events:
                         record = {**asdict(event), "date": _ny_date(event.time)}
+                        if event.entry_number == 5 and event.action == "submitted":
+                            record.update(activation_time=result.pending_entry.activation_time,
+                                          expiry_time=result.pending_entry.expiry_time)
                         if event.adjustment is None:
                             del record["adjustment"]
                         if event.order_id is None:
@@ -933,7 +974,13 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         entry_date = _ny_date(trade.entry_time)
                         exit_date = _ny_date(trade.exit_time)
                         signal_date = _ny_date(trade.signal_time)
-                        prior_daily = daily_stats.get(_ny_date(trade.bear_time) if trade.entry_number in (3, 4) else signal_date)
+                        if trade.entry_number == 5:
+                            reference_day = days[session_index[signal_date] + 1].date.isoformat()
+                        elif trade.entry_number in (3, 4):
+                            reference_day = _ny_date(trade.bear_time)
+                        else:
+                            reference_day = signal_date
+                        prior_daily = daily_stats.get(reference_day)
                         if prior_daily is not None and prior_daily["volume_sma20_ratio"] is not None:
                             prior_daily = {**prior_daily, "volume_sma20_ratio": float(prior_daily["volume_sma20_ratio"])}
                         case["trades"].append({**asdict(trade), "date": entry_date,

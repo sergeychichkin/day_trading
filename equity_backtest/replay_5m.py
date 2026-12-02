@@ -108,6 +108,21 @@ class Entry4Prior:
 
 
 @dataclass(frozen=True)
+class Entry5Settings:
+    enabled: bool = False
+    ema_period: int = 50
+    entry_atr_buffer: float = 0.25
+    stop_lookback_days: int = 1
+
+
+@dataclass(frozen=True)
+class Entry5Signal:
+    high: float
+    atr: float
+    stop_low: float
+
+
+@dataclass(frozen=True)
 class AccountSettings:
     starting_balance: float | Decimal = 100_000
     risk_pct: float | Decimal = 1
@@ -335,6 +350,34 @@ def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, eq
     return order, None
 
 
+def prepare_entry5(signal: Entry5Signal, session: Session, activation_time: int, expiry_time: int,
+                   settings: Entry5Settings, equity: float | Decimal,
+                   account: AccountSettings) -> tuple[PendingEntry | None, list[OrderEvent], str | None]:
+    close = session.close_utc
+    events = [OrderEvent(close, "signal", "Daily bear closed above its EMA", entry_number=5)]
+    tick = Fraction(str(account.tick_size))
+    try:
+        buffered_high = Fraction(str(signal.high)) + Fraction(str(settings.entry_atr_buffer)) * Fraction(str(signal.atr))
+        trigger = float(math.ceil(buffered_high / tick) * tick)
+    except (OverflowError, ValueError):
+        events.append(OrderEvent(close, "rejected", "Buffered daily high is outside the supported price range",
+                                 entry_number=5))
+        return None, events, "invalid_trigger"
+    stop = float((Fraction(str(signal.stop_low)) // tick) * tick)
+    if not 0 < stop < trigger:
+        events.append(OrderEvent(close, "rejected", "Daily low must round to a positive stop below the trigger",
+                                 trigger, stop, entry_number=5))
+        return None, events, "invalid_stop"
+    shares, budget = _size(trigger, stop, equity, account)
+    if not shares:
+        events.append(OrderEvent(close, "rejected", "Position rounds to zero shares", trigger, stop, shares,
+                                 entry_number=5))
+        return None, events, "cash_unavailable"
+    order = PendingEntry(close, close - STEP, trigger, stop, shares, budget, activation_time, expiry_time, 5)
+    events.append(order.event(close, "submitted", "Daily buy stop with fixed protective stop"))
+    return order, events, None
+
+
 def _prepare_ema_entry(number, prior, bar, atr, session_high, session_lower, rules, equity,
                        account, session, next_bar_open, events):
     if number == 3:
@@ -437,7 +480,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             entry_date = datetime.fromtimestamp(position.entry_time, NEW_YORK).date()
             holding_day = len(sessions(entry_date, session.date))
         level = None
-        if exit3_enabled and position.entry_number not in (3, 4) and 3 <= holding_day <= exit3_max_holding_days:
+        if exit3_enabled and position.entry_number in (1, 2) and 3 <= holding_day <= exit3_max_holding_days:
             level = max((value for value in prior_lowers if value is not None), default=None)
         trade = _advance(position, session, bars, atrs, 0, account, exit_mode, next_open, events,
                          level=level, last_exit3_day=holding_day == exit3_max_holding_days,
@@ -453,6 +496,8 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             events.append(pending_entry.event(session.open_utc, "activated", "Eligible from this bar's open"))
         position, fill_index = _fill_entry(pending_entry, bars, 0, account, events)
         if fill_index is None:
+            if pending_entry.expiry_time > session.close_utc:
+                return result(pending=pending_entry)
             events.append(pending_entry.event(pending_entry.expiry_time, "expired", "Buy stop expired without a fill"))
             first_signal_time = max(first_signal_time, pending_entry.expiry_time)
         elif position is None:

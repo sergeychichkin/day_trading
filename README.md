@@ -98,7 +98,37 @@ the signal. A reading equal to the limit passes, and a missing reading
 does not block the signal. The setting accepts nonnegative integers. The
 default of `24` passes every displayed RID count (`0`–`24`).
 
-All entries require a flat account with no working entry order to submit. When multiple entries qualify on the same bear candle, the first valid submission in entry-number order wins. A waiting entry can use a later eligible bear after an earlier order or position resolves. The candle that closes a position or rejects a working order is ineligible. The optional same-day-close and next-session-open comparisons use Entry 1 only.
+### Entry 5
+
+Enable Entry 5 in the symbol config to add its standalone scenario and include
+it in Combined. Entry 5 uses its initial protective stop and the enabled Exits
+4 and 5.
+
+```toml
+[entry5]
+enabled = true
+ema_period = 50
+entry_atr_buffer = 0.25
+stop_lookback_days = 1
+```
+
+At the completed NYSE daily close, require a bearish candle (`close < open`)
+that closes strictly above its daily close EMA, including the signal candle.
+The buy stop is the signal high plus `entry_atr_buffer ×` daily Wilder ATR(20),
+rounded up to the tick. The initial stop is the lowest low of the signal day
+and the preceding `stop_lookback_days` consecutive trading sessions, rounded
+down to the tick. Use `1` for two candles total, or `2` for three. Missing
+daily candles reset warmup; the EMA, ATR and stop lookback must all be ready.
+
+Use Entry 1's sizing and gap-fill checks. The trigger, initial stop and share
+count are fixed at submission. The order is active from the next regular NYSE
+open through the close of the third following trading session, including an
+early close. Subsequent qualifying signals do not replace a working order.
+If the replay ends before the order resolves, the report shows it as pending.
+The order audit shows the planned activation and expiry, and any eventual fill
+keeps the signal candle as its daily reference.
+
+All entries require a flat account with no working entry order to submit. When multiple intraday entries qualify on the same bear candle, the first valid submission in entry-number order wins. A waiting intraday entry can use a later eligible bear after an earlier order or position resolves. The five-minute candle that closes a position or rejects a working order is ineligible for intraday entries. Entry 5 checks the account at the daily close after those five-minute bars have been processed. The optional same-day-close and next-session-open comparisons use Entry 1 only.
 
 ### Shared stop for Exits 3–5
 
