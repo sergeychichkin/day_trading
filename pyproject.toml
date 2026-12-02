@@ -15,5 +15,4 @@ test = ["pytest>=8", "playwright>=1.50"]
 include = ["qqq_viewer*", "equity_backtest*"]
 
 [tool.setuptools.package-data]
-qqq_viewer = ["static/*"]
 equity_backtest = ["static/*", "static/vendor/*"]
