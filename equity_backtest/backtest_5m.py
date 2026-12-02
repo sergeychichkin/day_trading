@@ -20,6 +20,7 @@ from pathlib import Path
 
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
+from .performance import closed_trade_stats, entry_breakdown
 from .replay_5m import (
     AccountSettings, Entry2Settings, Entry3Prior, Entry3Settings, Entry4Prior, Entry4Settings,
     Entry5Settings, Entry5Signal, EntrySettings, StopCandidate, prepare_entry5,
@@ -589,10 +590,6 @@ def _point(points, timestamp, balance):
 
 
 def _stats(case, starting):
-    trades = case["trades"]
-    gains = math.fsum(trade["pnl"] for trade in trades if trade["pnl"] > 0)
-    losses = math.fsum(-trade["pnl"] for trade in trades if trade["pnl"] < 0)
-    profit_factor = gains / losses if losses else ("infinite" if gains else None)
     values = [point["value"] for point in case["equity"]]
     ending = values[-1] if values else starting
     peak, drawdown = starting, 0.0
@@ -600,12 +597,8 @@ def _stats(case, starting):
         peak = max(peak, value)
         drawdown = max(drawdown, 100 * (peak - value) / peak)
     return {
-        "trades": len(trades), "ending_equity": ending, "net_pnl": ending - starting,
+        **closed_trade_stats(case["trades"]), "ending_equity": ending, "net_pnl": ending - starting,
         "return_pct": 100 * (ending / starting - 1), "max_drawdown_pct": drawdown,
-        "win_rate": 100 * sum(trade["pnl"] > 0 for trade in trades) / len(trades) if trades else None,
-        "profit_factor": profit_factor,
-        "ambiguous": sum(trade["ambiguous"] for trade in trades),
-        **{key: sum(trade[key] for trade in trades) for key in ("commission", "slippage", "gap_slippage")},
     }
 
 
@@ -687,17 +680,14 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         (4, settings.exit4, settings.exit4_settings), (5, settings.exit5, settings.exit5_settings),
     ) if enabled)
     if settings.trailing_stop or daily_rules or settings.entry5.enabled:
-        labels["trailing_stop"] = "Exits 3–5 · Shared stop" if settings.trailing_stop and len(daily_rules) == 2 else "Managed stop"
+        labels["trailing_stop"] = "Combined"
     if not labels:
         raise ValueError("Enable at least one exit.")
-    runs = [(mode, label, mode, [1]) for mode, label in labels.items()]
     managed_entries = settings.managed_entries
+    runs = [(mode, label, mode, managed_entries if mode == "trailing_stop" else [1])
+            for mode, label in labels.items()]
     entry4_order = settings.entry4.order_rules(settings.entry3)
     ema_entries = [number for number in managed_entries if number in (3, 4)]
-    if len(managed_entries) > 1:
-        runs = [run for run in runs if run[0] != "trailing_stop"] + [
-            (f"entry{number}", f"Entry {number}", "trailing_stop", [number]) for number in managed_entries
-        ] + [("trailing_stop", "Combined", "trailing_stop", managed_entries)]
     cases = [{"id": case_id, "label": label, "exit_mode": mode, "entry_numbers": entries,
               "trades": [], "events": [], "equity": [], "skips": Counter(),
               **({"skips_by_entry": {str(number): Counter() for number in entries}} if len(entries) > 1 else {}),
@@ -1004,6 +994,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
             ))
     for case in cases:
         case["stats"] = _stats(case, initial)
+        if case["id"] == "trailing_stop":
+            case["entry_breakdown"] = entry_breakdown(case)
     exit_only_bars = len(tail_bars) if tail_bars is not None else 0
     fingerprinted_bars = sum(item["bars"] for item in retained_inputs) + warmup_bars + signal_bars + exit_only_bars
     for case in cases:
@@ -1069,6 +1061,22 @@ def output_path(path: Path | None, settings: BacktestSettings, coverage: dict | 
     return candidate
 
 
+def _combined_summary_line(label, stats):
+    def dollars(value):
+        return f"{'-' if value < 0 else ''}${abs(value):,.2f}"
+
+    win_rate = "n/a" if stats["win_rate"] is None else f"{stats['win_rate']:.2f}%"
+    factor = stats["profit_factor"]
+    profit_factor = f"{factor:.2f}" if isinstance(factor, (int, float)) else factor or "n/a"
+    open_note = "; open position" if stats.get("open_position") else ""
+    return (
+        f"{label}: {stats['trades']:,} closed trades; realized net P&L {dollars(stats['net_pnl'])}; "
+        f"win rate {win_rate}; profit factor {profit_factor}; commission {dollars(stats['commission'])}; "
+        f"slippage {dollars(stats['slippage'])}; adverse gap {dollars(stats['gap_slippage'])}; "
+        f"ambiguous {stats['ambiguous']:,}{open_note}."
+    )
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config/SPY.toml"))
@@ -1089,9 +1097,16 @@ def main(argv=None) -> int:
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(f"Five-minute backtest: {exc}", file=sys.stderr)
         return 1
-    for case in data["scenarios"]:
-        stats = case["stats"]
-        print(f"{case['label']}: {stats['trades']:,} trades; net P&L ${stats['net_pnl']:,.2f}.")
+    combined = next((case for case in data["scenarios"] if case["id"] == "trailing_stop"), None)
+    if combined is None:
+        for case in data["scenarios"]:
+            stats = case["stats"]
+            print(f"{case['label']}: {stats['trades']:,} trades; net P&L ${stats['net_pnl']:,.2f}.")
+    else:
+        rows = [(combined["label"], combined["stats"])]
+        rows.extend((f"Entry {row['entry_number']}", row) for row in combined["entry_breakdown"])
+        for label, stats in rows:
+            print(_combined_summary_line(label, stats))
     print(path)
     return 0
 

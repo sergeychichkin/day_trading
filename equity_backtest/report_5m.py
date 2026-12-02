@@ -7,6 +7,8 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from .performance import entry_breakdown
+
 STATIC = Path(__file__).with_name("static")
 CHART_LIBRARY = STATIC / "vendor" / "lightweight-charts.js"
 TOKENS = re.compile(r"\{\{(TITLE|HEADING|CSS|PAYLOAD|LIBRARY|SCRIPT|DAILY_CSS|DAILY_MARKUP|DAILY_PAYLOAD|DAILY_SCRIPT)\}\}")
@@ -34,13 +36,19 @@ def write_report(path: Path, data: dict, *, replace_existing: bool = False) -> N
     else:
         names = ", ".join(entries[:-1]) + (", and " if len(entries) > 2 else " and ") + entries[-1]
         heading = f"Five-Minute Entries {names} Backtest"
+    scenarios = [
+        {**case, "label": "Combined", "entry_breakdown": entry_breakdown(case)}
+        if case["id"] == "trailing_stop" else case
+        for case in data["scenarios"]
+    ]
     values = {
         "TITLE": html.escape(f'{data["ticker"]} {heading}'),
         "HEADING": html.escape(heading),
         "CSS": (STATIC / "report-5m.css").read_text(encoding="utf-8-sig"),
         "LIBRARY": CHART_LIBRARY.read_text(encoding="utf-8-sig"),
         "SCRIPT": (STATIC / "report-5m.js").read_text(encoding="utf-8-sig"),
-        "PAYLOAD": _script_json({key: value for key, value in data.items() if key != "daily_chart"}),
+        "PAYLOAD": _script_json({**{key: value for key, value in data.items() if key != "daily_chart"},
+                                 "scenarios": scenarios}),
         "DAILY_PAYLOAD": _script_json(data.get("daily_chart")),
         "DAILY_MARKUP": (STATIC / "daily-chart.html").read_text(encoding="utf-8").replace("{{PREFIX}}", "daily-"),
         "DAILY_CSS": (STATIC / "daily.css").read_text(encoding="utf-8-sig"),

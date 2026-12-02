@@ -1,6 +1,6 @@
 # Five-minute equity backtester
 
-Run Entries 1–4 against verified local five-minute and daily data for a US-listed stock or ETF. Open the standalone HTML for the chart, Executed Trades Log and order audit. The first trade-log column, **Entry**, shows the entry number.
+Run Entries 1–5 against verified local five-minute and daily data for a US-listed stock or ETF. Open the standalone HTML for the chart, Executed Trades Log and order audit. The first trade-log column, **Entry**, shows the entry number.
 
 ## Setup on Windows
 
@@ -15,7 +15,9 @@ python -m venv .venv
 
 The included SPY config uses the installed SPY caches. Toggle optional entries using `enabled` in their config sections. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default report for the selected dates and enabled entries, for example `output/SPY_5m_entry1_entry2_entry3_entry4_2020-01-02_2020-12-31.html`. [SPY config](config/SPY.toml)
 
-When a managed replay includes multiple entries, the report opens on **Combined**. Use the **Entry** dropdown to switch between the enabled entries and **Combined**. Each view starts with the configured balance. Combined shares one account across its entries.
+The managed replay runs the enabled entries through one shared account. The Executive Performance Summary and terminal output show **Combined** and contributions from the entry numbers that actually filled: closed trades, realized P&L, win rate, profit factor, costs, and ambiguity counts. A filled position still open at cutoff appears with its open-position status and contributes no realized P&L until it closes. Pending unfilled orders do not add entry rows.
+
+The report opens on **Combined**. The **Entry** dropdown lists the same filled entries and filters the trade log, price charts, and order audit. The summary account totals, closed-balance chart, and drawdown chart still show the real Combined account.
 
 In **Combined**, the report counts and displays skip reasons for each entry, including when multiple entries skip in the same session.
 
@@ -89,7 +91,7 @@ entry_atr_buffer = 0.25
 next_day_entry = false
 ```
 
-Entry 4 uses the buy stop formula, protective stop, sizing and Exits 4 and 5 described for Entry 3. Set Entry 4’s start time, ATR buffer and order expiry with `start_time`, `entry_atr_buffer` and `next_day_entry` under `[entry4]`. Any omitted order setting uses the corresponding `[entry3]` setting, including when Entry 3 is disabled. When enabled, Entry 4 gets a standalone report view and participates in Combined. The order audit shows both prior daily EMA values.
+Entry 4 uses the buy stop formula, protective stop, sizing and Exits 4 and 5 described for Entry 3. Set Entry 4’s start time, ATR buffer and order expiry with `start_time`, `entry_atr_buffer` and `next_day_entry` under `[entry4]`. Any omitted order setting uses the corresponding `[entry3]` setting, including when Entry 3 is disabled. When enabled, Entry 4 participates in Combined. The order audit shows both prior daily EMA values.
 
 Set `max_days_in_rid_range` separately under `[entry3]` and `[entry4]`. Each
 uses the **Daily RID Days** reading on its completed daily signal candle,
@@ -100,8 +102,8 @@ default of `24` passes every displayed RID count (`0`–`24`).
 
 ### Entry 5
 
-Enable Entry 5 in the symbol config to add its standalone scenario and include
-it in Combined. Entry 5 uses its initial protective stop and the enabled Exits
+Enable Entry 5 in the symbol config to include it in Combined.
+Entry 5 uses its initial protective stop and the enabled Exits
 4 and 5.
 
 ```toml
@@ -144,8 +146,10 @@ Use `trailing_stop`, `exit4` and `exit5` under `[exits]` to toggle the three rul
 
 To run the legacy exits, copy the TOML alongside the original and enable
 `same_day_close` or `next_session_open` in `[exits]`. For a legacy-only run,
-set `trailing_stop`, `exit4` and `exit5` to `false` and choose a distinct
-`--output`. Each legacy comparison and the shared-stop scenario compound independently.
+set `trailing_stop`, `exit4`, `exit5` and `[entry5].enabled` to `false`, and
+choose a distinct `--output`. The legacy comparisons compound independently.
+If a managed replay is enabled, the report and terminal show the Combined
+breakdown.
 If the next verified session is unavailable, the final
 signal day is excluded from next-open entries. The report gives the actual
 signal range and any exit-only date.

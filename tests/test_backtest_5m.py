@@ -19,6 +19,21 @@ def runner():
     return backtest_5m
 
 
+def combined_case(data):
+    return next(case for case in data["scenarios"] if case["id"] == "trailing_stop")
+
+
+def entry_activity(data, number):
+    case = combined_case(data)
+    pending = case["pending_entry"]
+    return {
+        "events": [event for event in case["events"] if event["entry_number"] == number],
+        "trades": [trade for trade in case["trades"] if trade["entry_number"] == number],
+        "skips": case["skips_by_entry"].get(str(number), {}),
+        "pending_entry": pending if pending and pending["entry_number"] == number else None,
+    }
+
+
 @pytest.fixture
 def replay_files(tmp_path):
     store = FiveMinuteStore(tmp_path / "spy.db")
@@ -117,7 +132,7 @@ def test_entry5_order_lifecycle_in_runner(runner, entry5_replay_files, signal_da
     settings = replace(runner.load_settings(config), exit5=True)
 
     def entry5_at(end):
-        return next(case for case in runner.run(settings, signal_day, end)["scenarios"] if case["id"] == "entry5")
+        return entry_activity(runner.run(settings, signal_day, end), 5)
 
     signal_only = entry5_at(signal_day)
     assert signal_only["pending_entry"]["expiry_time"] == expiry.close_utc
@@ -141,7 +156,7 @@ def test_entry5_order_lifecycle_in_runner(runner, entry5_replay_files, signal_da
 
 
 @pytest.mark.parametrize("status", ["pending", "open", "closed"])
-def test_entry5_combined_respects_flat_account_and_active_orders(runner, entry5_replay_files, status):
+def test_entry5_combined_respects_flat_account_and_active_orders(runner, entry5_replay_files, status, capsys, tmp_path):
     store, daily, config = entry5_replay_files
     day = date(2025, 11, 24)
     session, = sessions(day, day)
@@ -154,7 +169,8 @@ def test_entry5_combined_respects_flat_account_and_active_orders(runner, entry5_
         if status == "closed":
             db.execute("UPDATE bars SET open=94,low=90 WHERE time=?", (session.open_utc + 1500,))
     report = runner.run(runner.load_settings(config), day, day)
-    combined = next(case for case in report["scenarios"] if case["id"] == "trailing_stop")
+    combined, = report["scenarios"]
+    assert (combined["id"], combined["label"]) == ("trailing_stop", "Combined")
     submissions = [event for event in combined["events"] if event["action"] == "submitted"]
     assert [event["entry_number"] for event in submissions] == ([1, 5] if status == "closed" else [1]), combined["events"]
     if status == "open":
@@ -166,6 +182,52 @@ def test_entry5_combined_respects_flat_account_and_active_orders(runner, entry5_
         order = submissions[-1]
         expected = int(trade["equity_after"] * .01 / (order["trigger"] - order["stop"]))
         assert trade["pnl"] < 0 and order["shares"] == expected
+    rows = combined["entry_breakdown"]
+    assert [row["entry_number"] for row in rows] == ([] if status == "pending" else [1])
+    if status != "pending":
+        assert rows[0]["open_position"] is (status == "open")
+        assert rows[0]["trades"] == (1 if status == "closed" else 0)
+    assert sum(row["net_pnl"] for row in rows) == pytest.approx(combined["stats"]["net_pnl"])
+
+    config.write_text(config.read_text().replace("same_day_close=false", "same_day_close=true"), encoding="utf-8")
+    output = tmp_path / "combined.html"
+    assert runner.main(["--config", str(config), "--start", str(day), "--end", str(day),
+                        "--output", str(output)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split(":", 1)[0] for line in lines[:-1]] == (
+        ["Combined"] if status == "pending" else ["Combined", "Entry 1"])
+    if status == "open":
+        assert "open position" in lines[1]
+        assert "win rate n/a; profit factor n/a" in lines[1]
+    if status == "closed":
+        assert f"realized net P&L -${abs(rows[0]['net_pnl']):,.2f}" in lines[1]
+        assert "win rate 0.00%; profit factor 0.00" in lines[1]
+        for key, label in (("commission", "commission"), ("slippage", "slippage"), ("gap_slippage", "adverse gap")):
+            assert f"{label} ${rows[0][key]:,.2f}" in lines[1]
+        assert f"ambiguous {rows[0]['ambiguous']}" in lines[1]
+    assert lines[-1] == str(output)
+    embedded = output.read_text(encoding="utf-8").split('<script id="report-data" type="application/json">', 1)[1]
+    assert combined_case(json.loads(embedded.split("</script>", 1)[0]))["entry_breakdown"] == rows
+
+
+def test_combined_entry_contributions_reconcile_and_include_open_fills():
+    from equity_backtest.performance import entry_breakdown
+
+    def trade(number, pnl, ambiguous=False):
+        return {"entry_number": number, "pnl": pnl, "commission": 1.25,
+                "slippage": 0.10, "gap_slippage": 0.25, "ambiguous": ambiguous}
+
+    case = {"trades": [trade(3, 20, True), trade(1, 50), trade(3, -10)],
+            "open_position": {"entry_number": 2}, "pending_entry": {"entry_number": 5}}
+    one, two, three = entry_breakdown(case)
+    assert [row["entry_number"] for row in (one, two, three)] == [1, 2, 3]
+    assert sum(row["net_pnl"] for row in (one, two, three)) == 60
+    assert (one["trades"], one["win_rate"], one["profit_factor"]) == (1, 100, "infinite")
+    assert (two["trades"], two["net_pnl"], two["win_rate"], two["profit_factor"], two["open_position"]) == (
+        0, 0, None, None, True)
+    assert (three["trades"], three["win_rate"], three["profit_factor"], three["ambiguous"]) == (2, 50, 2, 1)
+    assert (three["commission"], three["slippage"], three["gap_slippage"]) == (2.50, 0.20, 0.50)
+    assert entry_breakdown({"trades": [], "open_position": None, "pending_entry": {"entry_number": 5}}) == []
 
 
 def test_entry5_can_submit_again_after_the_original_expires(runner, entry5_replay_files):
@@ -175,8 +237,7 @@ def test_entry5_can_submit_again_after_the_original_expires(runner, entry5_repla
     snapshot = json.loads(daily.read_bytes())
     next(row for row in snapshot["bars"] if row["time"] == str(end)).update(open=105, close=104)
     daily.write_text(json.dumps(snapshot), encoding="utf-8")
-    case = next(case for case in runner.run(runner.load_settings(config), start, end)["scenarios"]
-                if case["id"] == "entry5")
+    case = entry_activity(runner.run(runner.load_settings(config), start, end), 5)
     assert [event["action"] for event in case["events"] if event["time"] == friday.close_utc] == [
         "expired", "signal", "submitted",
     ]
@@ -190,7 +251,7 @@ def test_entry5_enabled_runs_with_only_legacy_exit_selected(runner, entry5_repla
     cases = {case["id"]: case for case in runner.run(settings, day, day)["scenarios"]}
     assert cases["same_day_close"]["entry_numbers"] == [1]
     assert cases["trailing_stop"]["entry_numbers"] == [1, 5]
-    assert cases["entry5"]["pending_entry"]["entry_number"] == 5
+    assert cases["trailing_stop"]["pending_entry"]["entry_number"] == 5
 
 
 def test_report_daily_chart_is_enriched_and_embedded_separately(runner, replay_files, tmp_path):
@@ -387,8 +448,8 @@ def test_entry3_config_and_scenarios(runner, replay_files, entry3_table, entry2_
     result = runner.run(settings)
     assert result["settings"]["entry3"]["start_time"] == "09:30"
     managed = [case for case in result["scenarios"] if case["exit_mode"] == "trailing_stop"]
-    assert [case["id"] for case in managed] == ([f"entry{number}" for number in numbers] if len(numbers) > 1 else []) + ["trailing_stop"]
-    assert managed[-1]["entry_numbers"] == numbers
+    assert [case["id"] for case in managed] == ["trailing_stop"]
+    assert managed[0]["entry_numbers"] == numbers
     entry_names = "_".join(f"entry{number}" for number in numbers)
     assert runner.output_path(None, settings, result["coverage"]).name.startswith(f"SPY_5m_{entry_names}_2025")
 
@@ -566,15 +627,16 @@ def test_entry4_configuration_and_replay(runner, replay_files, entry3_enabled, o
     data = runner.run(settings, monday.date, monday.date)
     cases = {case["id"]: case for case in data["scenarios"] if case["exit_mode"] == "trailing_stop"}
     entries = [1] + ([3] if entry3_enabled else []) + [4]
-    assert list(cases) == [*(f"entry{number}" for number in entries), "trailing_stop"]
+    assert list(cases) == ["trailing_stop"]
     assert cases["trailing_stop"]["entry_numbers"] == entries
-    events = cases["entry4"]["events"]
+    entry4 = entry_activity(data, 4)
+    events = entry4["events"]
     assert [event["action"] for event in events[:3]] == ["signal", "submitted", "activated"]
     if override_order_settings:
         assert len(events) == 3
         assert (events[1]["time"], events[1]["trigger"]) == (monday.open_utc + 300 * 62, 110)
         tuesday, = sessions(date(2025, 12, 2), date(2025, 12, 2))
-        assert cases["entry4"]["pending_entry"]["expiry_time"] == tuesday.open_utc + 300
+        assert entry4["pending_entry"]["expiry_time"] == tuesday.open_utc + 300
         assert (data["settings"]["entry4"]["start_time"], data["settings"]["entry4"]["entry_atr_buffer"],
                 data["settings"]["entry4"]["next_day_entry"]) == ("14:35", 0, True)
     else:
@@ -611,7 +673,7 @@ def test_entry_rid_limit_uses_completed_signal_candle(runner, replay_files, entr
         daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
         settings = replace(runner.load_settings(config), exit4=True, exit5=True)
         data = runner.run(settings, monday.date, monday.date)
-        scenario = next(case for case in data["scenarios"] if case["id"] == f"entry{entry_number}")
+        scenario = entry_activity(data, entry_number)
         return data, scenario
 
     baseline, qualified = replay()
@@ -664,7 +726,7 @@ def test_entry3_prior_at_publication_boundary(runner, replay_files):
     settings = replace(runner.load_settings(config), exit4=True, exit5=True)
 
     def entry3_case(data):
-        return next(case for case in data["scenarios"] if case["id"] == "entry3")
+        return entry_activity(data, 3)
 
     complete = runner.run(settings, monday.date, monday.date)
     trade, = entry3_case(complete)["trades"]
@@ -731,7 +793,7 @@ def test_runner_entry2_prior_at_publication_boundary(runner, replay_files):
     settings = replace(runner.load_settings(config), trailing_stop=True)
 
     def entry2_case(data):
-        return next(case for case in data["scenarios"] if case["id"] == "entry2")
+        return entry_activity(data, 2)
 
     seed_entry2_daily_volume(daily, friday.date, 100)
     assert not entry2_case(runner.run(settings, monday.date, monday.date))["events"]
@@ -776,7 +838,7 @@ def test_runner_entry2_compares_fractional_daily_volume_exactly(runner, replay_f
         db.execute("UPDATE bars SET open=104,high=105,low=102,close=103 WHERE time=?", (monday.open_utc,))
     config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
     settings = replace(runner.load_settings(config), trailing_stop=True)
-    case = next(case for case in runner.run(settings, monday.date, monday.date)["scenarios"] if case["id"] == "entry2")
+    case = entry_activity(runner.run(settings, monday.date, monday.date), 2)
     assert (case["pending_entry"] is not None) == qualifies
 
 
@@ -802,7 +864,7 @@ def test_runner_entry2_excludes_fractional_volume_at_exact_threshold(runner, rep
     config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
     settings = replace(runner.load_settings(config), trailing_stop=True)
     payload = runner.run(settings, friday.date, monday.date)
-    case = next(case for case in payload["scenarios"] if case["id"] == "entry2")
+    case = entry_activity(payload, 2)
     assert not case["events"]
     assert payload["months"]["2025-11"][0]["bars"][20]["volume_sma_20"] == 5.488
 

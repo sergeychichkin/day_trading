@@ -1,11 +1,11 @@
 import json
-from datetime import date
+from datetime import date, time
 
 import pytest
 from playwright.sync_api import expect
 
 from tests.test_backtest_5m import (
-    entry3_daily_rows, entry4_daily_rows, entry5_replay_files, replay_files, seed_entry2_daily_volume,
+    combined_case, entry3_daily_rows, entry4_daily_rows, entry5_replay_files, replay_files, seed_entry2_daily_volume,
 )
 
 
@@ -314,7 +314,7 @@ def test_trade_log_sorts_rid_days_with_missing_last(page, replay_files, tmp_path
 
 
 @pytest.mark.parametrize("overnight", [False, True])
-def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_path, overnight):
+def test_report_shows_entry2_only_when_it_fills_in_combined(page, replay_files, tmp_path, overnight):
     from dataclasses import replace
 
     from equity_backtest.backtest_5m import load_settings, run
@@ -344,27 +344,31 @@ def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_
     config.write_text(config.read_text() + "[entry2]\nenabled=true\n", encoding="utf-8")
     settings = replace(load_settings(config), trailing_stop=True)
     data = run(settings, friday.date, monday.date)
-    cases = {case["id"]: case for case in data["scenarios"]}
-    assert cases["entry1"]["trades"] == cases["trailing_stop"]["trades"]
-    assert [trade["entry_number"] for trade in cases["entry1"]["trades"]] == [1]
-    assert [trade["entry_number"] for trade in cases["entry2"]["trades"]] == [2]
+    combined = combined_case(data)
+    assert [trade["entry_number"] for trade in combined["trades"]] == [1]
     output = tmp_path / "entry-selector.html"
     write_report(output, data)
     page.context.set_offline(True)
     page.goto(output.as_uri())
     picker = page.get_by_role("combobox", name="Entry", exact=True)
-    expect(picker.locator("option")).to_have_text(["Entry 1", "Entry 2", "Combined"])
+    expect(picker.locator("option")).to_have_text(["Combined", "Entry 1"])
     expect(picker.locator("option:checked")).to_have_text("Combined")
-    for label, case_id, entry in (("Entry 1", "entry1", "1"), ("Entry 2", "entry2", "2"),
-                                 ("Combined", "trailing_stop", "1")):
-        picker.select_option(label=label)
-        expect(page.locator("#trades tbody td:first-child")).to_have_text(entry)
-        expect(page.locator("#ending-equity")).to_have_text(f"${cases[case_id]['stats']['ending_equity']:,.2f}")
-        expect(page.locator("#selected-equity")).to_contain_text(label)
     execution = page.locator("#execution")
     picker.select_option(label="Entry 1")
+    expect(page.locator("#trades tbody td:first-child")).to_have_text("1")
+    expect(page.locator("#ending-equity")).to_have_text(f"${combined['stats']['ending_equity']:,.2f}")
+    expect(page.locator("#selected-equity")).to_contain_text("Combined")
     expect(execution).not_to_contain_text("daily volume")
     expect(execution).not_to_contain_text("previous regular session's close")
+
+    settings = replace(settings, entry=replace(settings.entry,
+                                              entry1_start_time=time(15, 55), entry1_end_time=time(15, 55)))
+    data = run(settings, friday.date, monday.date)
+    assert [trade["entry_number"] for trade in combined_case(data)["trades"]] == [2]
+    output = tmp_path / "entry2-filled.html"
+    write_report(output, data)
+    page.goto(output.as_uri())
+    expect(picker.locator("option")).to_have_text(["Combined", "Entry 2"])
     picker.select_option(label="Entry 2")
     expect(page.locator("#parameters")).not_to_contain_text("Entry 1 bull window")
     expect(execution).to_contain_text("first eligible bear")
@@ -383,7 +387,7 @@ def test_report_selects_three_independent_entry_replays(page, replay_files, tmp_
 
 @pytest.mark.parametrize("entry2_enabled", [False, True])
 @pytest.mark.parametrize("next_day_entry", [False, True])
-def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_path, entry2_enabled, next_day_entry):
+def test_entry3_report_filters_combined(page, replay_files, tmp_path, entry2_enabled, next_day_entry):
     from dataclasses import replace
 
     from equity_backtest.backtest_5m import load_settings, run
@@ -404,7 +408,7 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
                       '[entry3]\nenabled=true\nstart_time="09:35"\nema_period=2\natr_sma_period=2\n'
                       f"next_day_entry={str(next_day_entry).lower()}\n", encoding="utf-8")
     data = run(replace(load_settings(config), exit4=True, exit5=True, trailing_stop=True), monday.date, monday.date)
-    entry3 = next(case for case in data["scenarios"] if case["id"] == "entry3")
+    entry3 = combined_case(data)
     assert [(trade["entry_number"], trade["entry_trigger"], trade["initial_stop"]) for trade in entry3["trades"]] == [
         (3, 111.01, 100),
     ]
@@ -412,7 +416,7 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
     write_report(output, data)
     page.context.set_offline(True)
     page.goto(output.as_uri())
-    names = ["Entry 1"] + (["Entry 2"] if entry2_enabled else []) + ["Entry 3", "Combined"]
+    names = ["Combined", "Entry 3"]
     picker = page.get_by_role("combobox", name="Entry", exact=True)
     expect(picker.locator("option")).to_have_text(names)
     expect(picker.locator("option:checked")).to_have_text("Combined")
@@ -437,7 +441,7 @@ def test_entry3_report_selects_standalone_and_combined(page, replay_files, tmp_p
 
 
 @pytest.mark.parametrize("entry3_enabled", [False, True])
-def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_path, entry3_enabled):
+def test_entry4_report_filters_combined(page, replay_files, tmp_path, entry3_enabled):
     from dataclasses import replace
 
     from equity_backtest.backtest_5m import load_settings, run
@@ -459,7 +463,7 @@ def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_p
     config.write_text(config.read_text() + f"[entry3]\nenabled={str(entry3_enabled).lower()}\nnext_day_entry=false\n"
                       "[entry4]\nenabled=true\nfast_ema_period=2\nslow_ema_period=3\n" + overrides, encoding="utf-8")
     data = run(replace(load_settings(config), exit4=True, exit5=True, trailing_stop=True), monday.date, monday.date)
-    entry4 = next(case for case in data["scenarios"] if case["id"] == "entry4")
+    entry4 = combined_case(data)
     assert [trade["entry_number"] for trade in entry4["trades"]] == [4]
     assert entry4["trades"][0]["prior_daily"]["date"] == str(friday.date)
     readings = {bar["time"]: bar["rid_days"] for bar in data["daily_chart"]["bars"]}
@@ -468,7 +472,7 @@ def test_entry4_report_selects_standalone_and_combined(page, replay_files, tmp_p
     write_report(output, data)
     page.context.set_offline(True)
     page.goto(output.as_uri())
-    names = ["Entry 1"] + (["Entry 3"] if entry3_enabled else []) + ["Entry 4", "Combined"]
+    names = ["Combined", "Entry 4"]
     picker = page.get_by_role("combobox", name="Entry", exact=True)
     expect(picker.locator("option")).to_have_text(names)
     expect(picker.locator("option:checked")).to_have_text("Combined")
@@ -660,7 +664,7 @@ def test_entry5_report_shows_daily_order_rule_and_chart(page, entry5_replay_file
     page.context.set_offline(True)
     page.goto(output.as_uri())
     picker = page.get_by_role("combobox", name="Entry", exact=True)
-    expect(picker.locator("option")).to_have_text(["Entry 1", "Entry 5", "Combined"])
+    expect(picker.locator("option")).to_have_text(["Combined", "Entry 5"])
     picker.select_option(label="Entry 5")
     execution = page.locator("#execution")
     expect(execution).to_contain_text("daily Wilder ATR(20)")
@@ -1092,6 +1096,90 @@ def test_report_labels_skips_as_new_entry_outcomes(page, replay_files, tmp_path)
     expect(page.locator("#skips")).to_contain_text("New-entry skips")
 
 
+def test_combined_report_filters_actual_fills_without_changing_the_account(page, replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.report_5m import write_report
+
+    _, daily, config = replay_files
+    snapshot = json.loads(daily.read_bytes())
+    for bar in snapshot["bars"]:
+        bar["volume"] = 100
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    data = run(load_settings(config), date(2025, 11, 26), date(2025, 11, 28))
+    source = data["scenarios"][0]
+    first, second = source["trades"]
+    second["entry_number"] = 2
+    source.update(id="trailing_stop", label="Combined", exit_mode="trailing_stop", entry_numbers=[1, 2, 3, 4],
+                  open_position={"entry_number": 3, "entry_date": second["date"],
+                                 "entry_time": second["exit_time"] - 300, "entry_price": 111,
+                                 "initial_stop": 97, "active_stop": 97, "shares": 10,
+                                 "mark_time": second["exit_time"], "mark_price": 112,
+                                 "unrealized_pnl": 9, "stop_adjustments": []})
+    source["events"].append({"entry_number": 4, "action": "signal", "time": first["signal_time"],
+                             "date": first["date"], "detail": "Suppressed entry"})
+    source["events"].append({"entry_number": 2, "action": "filled", "time": second["entry_time"],
+                             "date": second["date"], "detail": "Actual Entry 2 fill"})
+    output = tmp_path / "actual-combined-trades.html"
+    write_report(output, data)
+    capture_price(page)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+
+    picker = page.get_by_role("combobox", name="Entry", exact=True)
+    expect(picker.locator("option")).to_have_text(["Combined", "Entry 1", "Entry 2", "Entry 3"])
+    expect(picker.locator("option:checked")).to_have_text("Combined")
+    rows = page.locator("#scenarios tbody tr")
+    expect(rows.nth(2).locator("td").nth(2)).to_have_text(f"-${abs(second['pnl']):,.2f}")
+    expect(rows.nth(2).locator("td").nth(3)).to_have_text("—")
+    expect(rows.nth(2).locator("td").nth(4)).to_have_text("—")
+    open_row = rows.nth(3)
+    expect(open_row.locator("td").first).to_contain_text("Open position")
+    expect(open_row.locator("td").nth(1)).to_have_text("0")
+    expect(open_row.locator("td").nth(2)).to_have_text("$0.00")
+    account = page.locator("#summary").inner_text()
+    account_series = page.evaluate("[equityLine.data(), drawdownLine.data()]")
+
+    page.get_by_role("button", name="1 day", exact=True).click()
+    page.locator("#trades tbody tr").first.locator("td").first.click()
+    expect(page.locator("#daily-trade-details")).to_contain_text("Entry 1")
+    picker.select_option(label="Entry 2")
+    expect(page.locator("#daily-trade-details")).to_be_hidden()
+    expect(page.locator("#trades tbody td:first-child")).to_have_text("2")
+    expect(page.locator("#open-position")).to_be_hidden()
+    expect(page.locator("#orders")).to_contain_text("Actual Entry 2 fill")
+    expect(page.locator("#orders")).not_to_contain_text("Suppressed entry")
+    assert page.evaluate("dailyCandles.markers().map(marker => marker.text)") == ["Entry 2", "Same-day close"]
+    assert page.evaluate("""() => [...dailyTradeSeries].filter(series => series.options().color === '#f87171')
+        .flatMap(series => series.data()).map(point => point.time)""") == [second["date"]]
+    expect(page.locator("#selected-equity")).to_have_text("Combined closed balance")
+    assert page.locator("#summary").inner_text() == account
+    assert page.evaluate("[equityLine.data(), drawdownLine.data()]") == account_series
+
+    picker.select_option(label="Entry 3")
+    expect(page.locator("#open-position")).to_contain_text("Entry 3")
+    expect(page.locator("#trades")).to_contain_text("No trades for this entry selection")
+    assert page.evaluate("dailyCandles.markers().map(marker => marker.text)") == ["Entry 3"]
+
+    source["open_position"] = None
+    source["pending_entry"] = {"entry_number": 2, "trigger": 110, "expiry_time": second["exit_time"] + 86400,
+                               "mark_time": second["exit_time"]}
+    output = tmp_path / "combined-pending.html"
+    write_report(output, data)
+    page.goto(output.as_uri())
+    pending = page.locator("#pending-entry")
+    expect(pending).to_contain_text("Entry 2")
+    picker.select_option(label="Entry 1")
+    expect(pending).to_be_empty()
+    expect(page.locator("#orders")).not_to_contain_text("Actual Entry 2 fill")
+    picker.select_option(label="Entry 2")
+    expect(pending).to_contain_text("Entry 2")
+    expect(page.locator("#orders")).to_contain_text("Actual Entry 2 fill")
+    picker.select_option(label="Combined")
+    expect(pending).to_contain_text("Entry 2")
+    expect(page.locator("#orders")).to_contain_text("Suppressed entry")
+    assert page.evaluate("[...new Set([...tradeMarkers.values()].map(marker => entryNumber(marker.trade)))]") == [1, 2]
+
+
 def test_combined_report_shows_both_skips_from_one_session(page, replay_files, tmp_path):
     from dataclasses import replace
 
@@ -1114,6 +1202,7 @@ def test_combined_report_shows_both_skips_from_one_session(page, replay_files, t
     write_report(output, payload)
     page.context.set_offline(True)
     page.goto(output.as_uri())
+    expect(page.get_by_role("combobox", name="Entry", exact=True).locator("option")).to_have_text(["Combined"])
     skips = page.locator("#skips")
     expect(skips).to_contain_text("New-entry skips (Entry 1) · daily upper unavailable: 1")
     expect(skips).to_contain_text("New-entry skips (Entry 2) · entry2 prior unqualified: 1")

@@ -101,9 +101,13 @@ const tradeChartSessions = [...Object.values(data.months).flat(), ...(data.chart
     .sort((a, b) => a.date.localeCompare(b.date));
 const tradeSessionsBefore = data.trade_chart_sessions_before ?? 2;
 const tradeSessionsAfter = data.trade_chart_sessions_after ?? 20;
-const compareEntries = data.scenarios.some(item => ["entry2", "entry3", "entry4", "entry5"].includes(item.id));
-const reportCases = compareEntries ? data.scenarios.filter(item => item.exit_mode === "trailing_stop") : data.scenarios;
-let active = compareEntries ? reportCases.find(item => item.id === "trailing_stop") : reportCases[0];
+const combined = data.scenarios.find(item => item.id === "trailing_stop");
+const summaryRows = combined ? [
+    combined,
+    ...combined.entry_breakdown.map(stats => ({id: `entry${stats.entry_number}`, label: entryLabel(stats), stats})),
+] : data.scenarios;
+let active = summaryRows[0];
+let plottedAccount;
 let dailyMode = false;
 let dailySnapshot;
 let dailyChart;
@@ -616,7 +620,7 @@ function drawTradeLog() {
     const body = tradeTable.tBodies[0];
     body.replaceChildren();
     if (!active.trades.length) {
-        addRow(body, [compareEntries ? "No trades for this entry selection" : "No trades for this exit scenario"])
+        addRow(body, [combined ? "No trades for this entry selection" : "No trades for this exit scenario"])
             .cells[0].colSpan = tradeHeaders.length;
         return;
     }
@@ -670,8 +674,23 @@ function drawOpenPosition() {
     summary.append(details, button("Show open entry", () => jumpTrade(position, false)));
 }
 
+function combinedEntryView(number) {
+    const matches = item => item != null && entryNumber(item) === number;
+    return {
+        ...combined,
+        entry_numbers: [number],
+        trades: combined.trades.filter(matches),
+        events: combined.events.filter(matches),
+        open_position: matches(combined.open_position) ? combined.open_position : null,
+        pending_entry: matches(combined.pending_entry) ? combined.pending_entry : null,
+        skips_by_entry: {[number]: combined.skips_by_entry?.[number]
+            ?? (combined.entry_numbers.length === 1 ? combined.skips : {})},
+    };
+}
+
 function drawScenario() {
-    active = reportCases.find(item => item.id === get("scenario").value) ?? reportCases[0];
+    const selection = summaryRows.find(item => item.id === get("scenario").value) ?? summaryRows[0];
+    active = combined && selection !== combined ? combinedEntryView(selection.stats.entry_number) : selection;
     if (selectedTrade) {
         const old = selectedTrade.trade;
         const replacement = [...active.trades, active.open_position].find(trade => trade
@@ -685,7 +704,7 @@ function drawScenario() {
     const entry4Active = active.entry_numbers?.includes(4);
     const entry5Active = active.entry_numbers?.includes(5);
     const emaEntryActive = entry3Active || entry4Active;
-    const managed = compareEntries || active.id === "trailing_stop";
+    const managed = active.id === "trailing_stop";
     const firstWindow = entry1Active ? ` · Entry 1 bull window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
     const secondWindow = entry2Active ? ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
         + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×` : "";
@@ -752,17 +771,21 @@ function drawScenario() {
     get("net-pnl").textContent = money(stats.net_pnl);
     get("trade-count").textContent = count.format(stats.trades);
     get("max-drawdown").textContent = pct(stats.max_drawdown_pct);
-    get("selected-equity").textContent = `${active.label} closed balance`;
     [...get("scenarios").tBodies[0].rows].forEach((row, i) =>
-        row.classList.toggle("active-scenario", reportCases[i] === active));
-    equityLine.setData(active.equity);
-    let peak = data.settings.account.starting_balance;
-    drawdownLine.setData(active.equity.map(({time, value}) => {
-        peak = Math.max(peak, value);
-        return {time, value: 100 * (value / peak - 1)};
-    }));
-    equity.timeScale().fitContent();
-    drawdown.timeScale().fitContent();
+        row.classList.toggle("active-scenario", summaryRows[i] === selection));
+    const accountCase = combined ?? active;
+    if (plottedAccount !== accountCase) {
+        get("selected-equity").textContent = `${accountCase.label} closed balance`;
+        equityLine.setData(accountCase.equity);
+        let peak = account.starting_balance;
+        drawdownLine.setData(accountCase.equity.map(({time, value}) => {
+            peak = Math.max(peak, value);
+            return {time, value: 100 * (value / peak - 1)};
+        }));
+        equity.timeScale().fitContent();
+        drawdown.timeScale().fitContent();
+        plottedAccount = accountCase;
+    }
     const skipGroups = active.skips_by_entry
         ? Object.entries(active.skips_by_entry).map(([number, reasons]) => [`Entry ${number}`, reasons])
         : [[active.label, active.skips]];
@@ -788,14 +811,16 @@ function drawScenario() {
     else if (selectedTrade) jumpIntradayTrade(selectedTrade.trade, selectedTrade.exit);
 }
 
-if (compareEntries) {
+if (combined) {
     get("scenario-label").textContent = "Entry";
     get("scenario-heading").textContent = "Entry";
+    get("combined-summary-note").hidden = false;
 }
-for (const item of reportCases) {
+for (const item of summaryRows) {
     get("scenario").add(new Option(item.label, item.id));
     const stats = item.stats;
-    addRow(get("scenarios").tBodies[0], [item.label, count.format(stats.trades), money(stats.net_pnl),
+    const label = stats.open_position ? `${item.label} · Open position` : item.label;
+    addRow(get("scenarios").tBodies[0], [label, count.format(stats.trades), money(stats.net_pnl),
         pct(stats.return_pct), pct(stats.max_drawdown_pct), pct(stats.win_rate), profitFactor(stats.profit_factor), money(stats.commission),
         money(stats.slippage), money(stats.gap_slippage), count.format(stats.ambiguous),
     ]);
