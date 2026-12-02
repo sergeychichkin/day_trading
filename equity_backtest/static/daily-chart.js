@@ -1,12 +1,11 @@
 "use strict";
 
-function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {}) {
-    const get = id => root.querySelector(`#${prefix}${id}`);
+function createDailyChart(root, snapshot) {
+    const get = id => root.querySelector(`#daily-${id}`);
     const monthPicker = get("month");
     const coverage = get("coverage");
     const empty = get("empty");
     const contextButton = get("session-context");
-    const ridToggle = get("toggle-rid");
     const green = "#10b981", red = "#ef4444", blue = "#38bdf8";
     const emaColors = {up: green, down: red, neutral: "#aebbd0"};
     const upperColor = "#f0bf7f", lowerColor = "#c6a1fa";
@@ -27,7 +26,6 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
     const missingByMonth = new Map();
     const gapStarts = new Set();
     const createdLines = [];
-    let ridLines = [];
     const tradeLines = [];
     let tradeOverlay = {fills: [], stops: []};
     let history, plottedBars, through, lastDate;
@@ -182,14 +180,12 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
     }
 
     function plotLine(chart, bars, field, options, {colorFor, startsRun, minPoints = 1, collection = createdLines} = {}) {
-        const lines = [];
         let run = [];
         function finishRun() {
             if (run.length >= minPoints) {
                 const series = chart.addLineSeries({...lineOptions, ...options});
                 series.setData(run);
                 collection.push([chart, series]);
-                lines.push(series);
             }
             run = [];
         }
@@ -205,7 +201,6 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             run.push(point);
         });
         finishRun();
-        return lines;
     }
 
     function plotBars(bars) {
@@ -226,8 +221,9 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
             startsRun: (previous, bar) => bar.rid_up !== previous.rid_up || bar.rid_down !== previous.rid_down,
             minPoints: 3,
         };
-        ridLines = ["rid_up", "rid_down"].flatMap(field => plotLine(priceChart, bars, field,
-            {color: cssColor("--rid-color"), visible: ridToggle?.checked ?? true}, ridSegments));
+        for (const field of ["rid_up", "rid_down"]) {
+            plotLine(priceChart, bars, field, {color: cssColor("--rid-color")}, ridSegments);
+        }
         volatilityDates.setData(bars.map(({time}) => ({time})));
         plotLine(volatilityChart, bars, "atr_close_pct", {...volatilityOptions, color: cssColor("--atr-color")});
         plotLine(volatilityChart, bars, "atr_close_sma", {...volatilityOptions, color: cssColor("--atr-sma-color")});
@@ -342,11 +338,6 @@ function createDailyChart(root, snapshot, {prefix = "", initialMonth = true} = {
 
     monthPicker.addEventListener("change", () => showMonth());
     contextButton.addEventListener("click", () => showMonth(!showingContext));
-    ridToggle?.addEventListener("change", () => {
-        get("rid-reading").hidden = !ridToggle.checked;
-        for (const line of ridLines) line.applyOptions({visible: ridToggle.checked});
-    });
-    if (initialMonth) showMonth();
     return {
         showMonth(month, focusDate) {
             monthPicker.value = month;

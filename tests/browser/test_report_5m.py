@@ -550,8 +550,8 @@ def test_report_daily_long_trade_window_and_return_to_exact_fill(page, replay_fi
     from equity_backtest.backtest_5m import load_settings, run
     from equity_backtest.history_5m import sessions
     from equity_backtest.report_5m import write_report
-    from equity_viewer.report_data import daily_report_snapshot
-    from tests.test_equity_viewer_server import series
+    from equity_backtest.report_data import daily_report_snapshot
+    from tests.test_daily_report_data import series
 
     _, _, config = replay_files
     data = run(load_settings(config), date(2025, 11, 26), date(2025, 12, 1))

@@ -437,7 +437,7 @@ function initializeDailyChart() {
     dailyBarDates = new Set(dailySnapshot.bars.map(bar => bar.time));
     host.append(get("report-daily-widget").content.cloneNode(true));
     host.hidden = false;
-    dailyChart = createDailyChart(host, dailySnapshot, {prefix: "daily-", initialMonth: false});
+    dailyChart = createDailyChart(host, dailySnapshot);
 }
 
 function dailyTradeFills(trade, selectedExit = null) {

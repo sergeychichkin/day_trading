@@ -18,8 +18,6 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
-from equity_viewer.report_data import daily_report_snapshot
-
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
 from .replay_5m import (
@@ -28,6 +26,7 @@ from .replay_5m import (
     qualify_entry2_prior, replay_day, session_vwap_totals,
 )
 from .report_5m import _validate_windows_output_name
+from .report_data import daily_report_snapshot
 from .snapshot import SQLITE_SIDECARS, read_snapshot
 from .history_5m import BAR_FIELDS, STEP, FiveMinuteBar, expected_times, normalize_bar, publication, sessions
 SPY_CONTRACT = 756733

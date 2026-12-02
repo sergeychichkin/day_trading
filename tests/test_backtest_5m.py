@@ -193,11 +193,10 @@ def test_entry5_enabled_runs_with_only_legacy_exit_selected(runner, entry5_repla
     assert cases["entry5"]["pending_entry"]["entry_number"] == 5
 
 
-def test_report_daily_chart_matches_viewer_and_is_embedded_separately(runner, replay_files, tmp_path):
+def test_report_daily_chart_is_enriched_and_embedded_separately(runner, replay_files, tmp_path):
+    from equity_backtest.indicators import enrich
     from equity_backtest.report_5m import write_report
-    from equity_viewer.daily import load_snapshot
-    from equity_viewer.indicators import enrich
-    from tests.test_equity_viewer_server import series
+    from tests.test_daily_report_data import series
 
     _, daily, config = replay_files
     snapshot = series(missing=["2025-09-05"])
@@ -205,7 +204,7 @@ def test_report_daily_chart_matches_viewer_and_is_embedded_separately(runner, re
     daily.write_text(json.dumps(snapshot), encoding="utf-8")
     config.write_text(config.read_text() + "[chart]\ndaily_ema_period=3\ndaily_atr_sma_period=2\n", encoding="utf-8")
     data = runner.run(runner.load_settings(config))
-    expected = enrich(load_snapshot(daily, "SPY"), ema_period=3, atr_sma_period=2)
+    expected = enrich(snapshot, ema_period=3, atr_sma_period=2)
     chart = data["daily_chart"]
     assert chart["bars"] == expected["bars"]
     assert chart["missing_sessions"] == ["2025-09-05"]

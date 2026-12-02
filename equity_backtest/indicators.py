@@ -1,9 +1,9 @@
-"""Add viewer-only daily indicator values without changing the cache."""
+"""Add report daily indicator values without changing the cache."""
 
 from collections import deque
 from decimal import Decimal
 
-from equity_backtest.execution import WilderATR
+from .execution import WilderATR
 
 
 RID_TOLERANCE = Decimal("0.01")

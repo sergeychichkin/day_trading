@@ -1,6 +1,6 @@
 # Retained daily viewer and data tools
 
-For new daily chart usage, see [`equity_viewer`](../README.md#daily-viewer-for-us-stocks-and-etfs). The SPY-only entry points below remain available for compatibility.
+For daily trade charts, see the [five-minute backtest report](../README.md). The SPY-only entry points below remain available.
 
 - `server.py` serves the local SPY daily viewer and `/api/spy/daily` on localhost. It reads `data/spy_daily.json` by default and uses the chart library bundled with `equity_backtest`.
 - `spy_daily.py` refreshes the SPY Yahoo daily snapshot. It keeps the completed NYSE sessions, OHLCV, EMA20 direction and daily levels.

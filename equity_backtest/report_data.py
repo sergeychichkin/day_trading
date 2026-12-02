@@ -5,21 +5,27 @@ from math import isfinite
 
 from pandas import Timestamp
 
-from equity_backtest.history_5m import sessions
-
-from .daily import INDICATOR_FIELDS, PRICE_FIELDS, _finite, _session_day
+from .history_5m import sessions
 from .indicators import enrich
 
 _CALENDAR_FIRST = Timestamp.min.date() + timedelta(days=1)
 _CALENDAR_LAST = Timestamp.max.date() - timedelta(days=1)
+PRICE_FIELDS = ("open", "high", "low", "close", "volume")
+INDICATOR_FIELDS = ("volume_sma_20", "ema_20", "upper", "lower")
 
 
 def _date_or_none(value):
+    if not isinstance(value, str):
+        return None
     try:
-        day = date.fromisoformat(_session_day(value))
+        day = date.fromisoformat(value)
     except ValueError:
         return None
-    return day if _CALENDAR_FIRST <= day <= _CALENDAR_LAST else None
+    return day if day.isoformat() == value and _CALENDAR_FIRST <= day <= _CALENDAR_LAST else None
+
+
+def _finite(value) -> bool:
+    return type(value) in (int, float) and isfinite(value)
 
 
 def _chart_bar(row):

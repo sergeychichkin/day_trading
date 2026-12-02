@@ -1,13 +1,9 @@
-import json
-from contextlib import contextmanager
 from datetime import date
-from threading import Thread
-from urllib.error import HTTPError
-from urllib.request import urlopen
 
 import pytest
 
 from equity_backtest.history_5m import sessions
+from equity_backtest.indicators import enrich
 
 
 def series(count=80, *, missing=(), flat=False):
@@ -23,23 +19,7 @@ def series(count=80, *, missing=(), flat=False):
             "bars": bars, "missing_sessions": list(missing), "through": bars[-1]["time"]}
 
 
-@contextmanager
-def running_daily_server(**kwargs):
-    from equity_viewer.server import make_server
-
-    with make_server(0, **kwargs) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield f"http://127.0.0.1:{server.server_port}"
-        finally:
-            server.shutdown()
-            thread.join()
-
-
 def test_indicator_formulas_and_window_boundaries():
-    from equity_viewer.indicators import enrich
-
     snapshot = series()
     snapshot["bars"][50].update(high=104, close=103)
     unchanged = series()
@@ -56,8 +36,6 @@ def test_indicator_formulas_and_window_boundaries():
 
 
 def test_indicators_reset_at_missing_session_not_holiday():
-    from equity_viewer.indicators import enrich
-
     snapshot = series(missing=["2025-09-05"])
     data = {bar["time"]: bar for bar in enrich(snapshot, ema_period=3, atr_sma_period=2)["bars"]}
     assert data["2025-09-02"]["atr_close_pct"] == 4  # Across Labor Day and a new month.
@@ -68,8 +46,6 @@ def test_indicators_reset_at_missing_session_not_holiday():
 
 
 def test_flat_zero_denominators():
-    from equity_viewer.indicators import enrich
-
     bar = enrich(series(flat=True))["bars"][-1]
     assert bar["atr_close_pct"] == bar["atr_close_sma"] == 0
     assert bar["body_atr20"] is None and bar["volume_ratio"] is None
@@ -81,8 +57,6 @@ def test_flat_zero_denominators():
     (104, (104, 96)), (96, (104, 96)),
 ])
 def test_rid_strict_cent_boundaries(close, expected):
-    from equity_viewer.indicators import enrich
-
     snapshot = series(count=2)
     snapshot["bars"][1].update(high=104, low=96, close=close)
     last = enrich(snapshot)["bars"][-1]
@@ -92,8 +66,6 @@ def test_rid_strict_cent_boundaries(close, expected):
 
 
 def test_rid_resets_after_25_sessions_and_after_a_gap():
-    from equity_viewer.indicators import enrich
-
     snapshot = series(count=27)
     snapshot["bars"][25].update(high=104, low=96)
     bars = enrich(snapshot)["bars"]
@@ -108,32 +80,3 @@ def test_rid_resets_after_25_sessions_and_after_a_gap():
     last = enrich(gap_snapshot)["bars"][-1]
     assert (last["rid_up"], last["rid_down"]) == (104, 96)
     assert last["rid_days"] == 0
-
-
-def test_api_serves_custom_settings_read_only(tmp_path):
-    from equity_viewer.server import make_server
-
-    with pytest.raises(ValueError, match="positive"):
-        make_server(0, ticker="AAPL", ema_period=0)
-
-    path = tmp_path / "daily space.json"
-    with running_daily_server(cache=path, ticker="aapl", ema_period=3, atr_sma_period=2) as url:
-        endpoint = f"{url}/api/daily"
-        with urlopen(endpoint) as response:
-            empty = json.load(response)
-        assert empty["ticker"] == "AAPL" and empty["bars"] == [] and empty["through"] is None
-        assert empty["cache_override"] == str(path)
-        assert empty["settings"] == {"ema_period": 3, "atr_sma_period": 2}
-        original = json.dumps(series()).encode()
-        path.write_bytes(original)
-        with urlopen(endpoint) as response:
-            assert response.headers["Cache-Control"] == "no-store"
-            payload = json.load(response)
-        assert payload["bars"][2]["extra_ema"] == 100
-        assert payload["bars"][20]["atr_close_sma"] == 4
-        assert path.read_bytes() == original
-        path.write_text(json.dumps(dict(series(), ticker="SPY")), encoding="utf-8")
-        with pytest.raises(HTTPError) as error:
-            urlopen(endpoint)
-        assert error.value.code == 400
-        assert "bars" not in json.load(error.value)

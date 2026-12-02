@@ -7,8 +7,6 @@ import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from equity_viewer.chart_assets import DAILY_STATIC, daily_chart_markup
-
 STATIC = Path(__file__).with_name("static")
 CHART_LIBRARY = STATIC / "vendor" / "lightweight-charts.js"
 TOKENS = re.compile(r"\{\{(TITLE|HEADING|CSS|PAYLOAD|LIBRARY|SCRIPT|DAILY_CSS|DAILY_MARKUP|DAILY_PAYLOAD|DAILY_SCRIPT)\}\}")
@@ -44,9 +42,9 @@ def write_report(path: Path, data: dict, *, replace_existing: bool = False) -> N
         "SCRIPT": (STATIC / "report-5m.js").read_text(encoding="utf-8-sig"),
         "PAYLOAD": _script_json({key: value for key, value in data.items() if key != "daily_chart"}),
         "DAILY_PAYLOAD": _script_json(data.get("daily_chart")),
-        "DAILY_MARKUP": daily_chart_markup("daily-", show_rid_toggle=False),
-        "DAILY_CSS": (DAILY_STATIC / "daily.css").read_text(encoding="utf-8-sig"),
-        "DAILY_SCRIPT": (DAILY_STATIC / "daily-chart.js").read_text(encoding="utf-8-sig"),
+        "DAILY_MARKUP": (STATIC / "daily-chart.html").read_text(encoding="utf-8").replace("{{PREFIX}}", "daily-"),
+        "DAILY_CSS": (STATIC / "daily.css").read_text(encoding="utf-8-sig"),
+        "DAILY_SCRIPT": (STATIC / "daily-chart.js").read_text(encoding="utf-8-sig"),
     }
     template = (STATIC / "report-5m.html").read_text(encoding="utf-8-sig")
     report = TOKENS.sub(lambda match: values[match[1]], template)

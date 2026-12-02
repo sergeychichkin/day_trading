@@ -73,6 +73,19 @@ def test_new_daily_snapshot_identifies_yahoo_spy(refresh, tmp_path, days):
     }
 
 
+def test_spy_downloader_preserves_existing_cache_for_another_ticker(refresh, tmp_path, days):
+    now = datetime(2000, 3, 1, tzinfo=timezone.utc)
+    frame = prices(days[:10])
+    snapshot = run(refresh, tmp_path, frame, now=now)
+    cache = tmp_path / "spy.json"
+    original = json.dumps({**snapshot, "ticker": "AAPL"}).encode("utf-8")
+    cache.write_bytes(original)
+
+    with pytest.raises(ValueError, match="ticker"):
+        refresh(cache, now, download=lambda *args, **kwargs: frame)
+    assert cache.read_bytes() == original
+
+
 def test_sma_warmup_and_ema_slope_colors(refresh, tmp_path, days):
     values = [(v, v, v, v, v) for v in [*range(1, 22), 11.5, 1, 10.5]]
     bars = run(refresh, tmp_path, prices(days[:len(values)], values))["bars"]

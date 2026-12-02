@@ -21,5 +21,3 @@
 .atr-sma-color { color: var(--atr-sma-color); }
 .legend .extra-ema dd { color: var(--extra-ema-color); }
 .legend .daily-rid-reading dd { color: var(--rid-color); }
-.legend .daily-rid-reading[hidden] { display: none; }
-.rid-toggle { display: inline-flex; align-items: center; gap: 5px; }

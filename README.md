@@ -174,7 +174,7 @@ the active RID range through the same signal-reference candle as the other daily
 columns. A close must be strictly more than one cent inside both bounds. A new
 range shows `0`, including resets at the 25-session limit or after a gap. An
 unavailable reference candle shows `—`.
-Use **1 day** in the trade chart to see the viewer's two daily panes, including
+Use **1 day** in the trade chart to see the daily price and volatility panes, including
 RID and ATR/Close. The RID bands and legend reading are always enabled in the
 report. For the active scenario, green **Entry** labels appear below
 the daily candles. Red labels above them show the recorded exit reason, such as
@@ -200,27 +200,6 @@ reflected in net P&L.
 **Profit factor** is total net P&L from winning trades divided by the absolute
 net P&L from losing trades, after modeled costs. It is calculated separately
 for each exit scenario; `∞` means wins without losses and `—` means no nonzero trades.
-
-## Daily viewer for U.S. stocks and ETFs
-
-Refresh a ticker's daily snapshot from Yahoo Finance, then serve it locally:
-
-```powershell
-.\.venv\Scripts\python.exe -m equity_viewer.daily --ticker AAPL
-.\.venv\Scripts\python.exe -m equity_viewer.server --ticker AAPL --port 8765
-```
-
-Open [the daily viewer](http://127.0.0.1:8765/daily). Replace `AAPL` with an ETF such as `IWM` in both commands, or use Yahoo's spelling for U.S. class shares, such as `BRK-B`. The server shows one ticker at a time and does not need internet access. Both commands default to `data/<ticker>_daily.json` with the ticker in lowercase. For a different path, pass `--cache <path>` to both. Existing compatible Yahoo snapshots can be viewed without a refresh; the previous SPY-only commands and `/spy` route still work.
-
-The downloader fetches regular-session daily OHLCV without dividend adjustment, from January 2000 through the last completed U.S. session. It reports missing sessions from the first available bar onward. Older downloads, downloads that drop installed bars, and caches for a different ticker are rejected. Rerun the downloader and reload the page to refresh the viewer.
-
-The **Month** picker fits both panes to a month. Pan or zoom either pane to move both; hover either pane to update the legend. For a month with just one cached bar, **Show adjacent sessions** restores the surrounding dates.
-
-- The price chart keeps EMA(20), the two prior-10-session daily levels, and the volume and volume SMA(20) plots. It adds a close **EMA(50)**; use `--ema-period` on the server to change it.
-- **RID [LazyBear]** shows gray upper and lower Range Identifier bands with a hover reading and a visibility toggle. A range starts at the session's high and low. Its close must stay strictly more than one cent inside both bounds, and a range lasts at most 25 sessions before its bounds are recalculated. The chart draws stretches with at least three consecutive sessions at the same bounds.
-- The legend shows **Volume Ratio** (`volume ÷ volume SMA(20)`), **ATR/Close %** (`100 × Wilder ATR(20) ÷ close`), and **Body/ATR20** (`abs(close − open) ÷ ATR(20)`).
-- The lower pane plots **ATR/Close %** and its **SMA(60)**. Its legend shows both values for the selected session and their ratio as a multiple (e.g., `1.25×` means 25% above the SMA). To use a 40-session average, start the server with `--atr-sma-period 40`. Both period flags take positive integers and leave the cache untouched.
-- Averages include the displayed session. Indicators carry across months and scheduled closures, but restart after a missing scheduled session. The legend shows `—` before warmup or when a ratio's denominator is zero.
 
 ## Existing data and acquisition
 
