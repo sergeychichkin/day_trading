@@ -761,7 +761,7 @@ function drawScenario() {
     const managed = active.id === "trailing_stop";
     const firstWindow = entry1Active ? ` · Entry 1 ${shortReplay ? "bear" : "bull"} window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
     const secondWindow = !entry2Active ? "" : shortReplay
-        ? ` · Entry 2 at daily close · EMA(${shortEntry2.fast_ema_period}) < EMA(${shortEntry2.slow_ema_period}) · ${shortEntry2.rid_days} prior RID days`
+        ? ` · Entry 2 at daily close · EMA(${shortEntry2.fast_ema_period}) < EMA(${shortEntry2.slow_ema_period}) · At least ${shortEntry2.rid_days} prior RID days`
         : ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
             + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×`;
     const entry3Start = entry3?.start_time ?? "09:30";
@@ -814,7 +814,7 @@ function drawScenario() {
         + secondWindow + entry3Parameters + entry4Parameters + entry5Parameters
         + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
     const entry2Execution = !entry2Active ? "" : shortReplay
-        ? `Entry 2 requires ${shortEntry2.rid_days} prior RID days, fast daily EMA(${shortEntry2.fast_ema_period}) below slow EMA(${shortEntry2.slow_ema_period}), `
+        ? `Entry 2 requires at least ${shortEntry2.rid_days} prior RID days, fast daily EMA(${shortEntry2.fast_ema_period}) below slow EMA(${shortEntry2.slow_ema_period}), `
             + "and a daily bear closing strictly below the prior RID lower band. "
             + `The sell stop is the breakdown low minus ${shortEntry2.entry_atr_buffer} × daily ATR(20), rounded down. `
             + `The buy-to-cover stop is the highest high of the range and breakdown candle plus ${shortEntry2.stop_atr_buffer} × daily ATR(20), rounded up. `

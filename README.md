@@ -138,7 +138,7 @@ valid_sessions = 3
 
 - The completed breakdown candle must be bearish and close strictly below the
   previous session's RID lower band. The previous session's **Daily RID Days**
-  must equal `rid_days`; the anchor candle counts as `0`. Fast daily EMA must
+  must be at least `rid_days`; the anchor candle counts as `0`. Fast daily EMA must
   be strictly below slow daily EMA, both including the breakdown close.
 - At the close, if the short account is flat and has no working entry order,
   submit a sell stop at the breakdown low minus `entry_atr_buffer × daily

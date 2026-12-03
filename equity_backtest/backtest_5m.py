@@ -470,7 +470,7 @@ def _short_entry2_signals(snapshot: dict, end: date, settings: ShortEntry2Settin
     fast = _ExactDailyEMA(settings.fast_ema_period)
     slow = _ExactDailyEMA(settings.slow_ema_period)
     atr = WilderATR(20)
-    history = deque(maxlen=settings.rid_days + 1)
+    history = deque(maxlen=RID_MAX_SESSIONS)
     signals = {}
     for day in snapshot["session_dates"]:
         if day > end_date:
@@ -486,14 +486,17 @@ def _short_entry2_signals(snapshot: dict, end: date, settings: ShortEntry2Settin
         fast.update(close)
         slow.update(close)
         atr_value = atr.update_prices(bar["high"], bar["low"], bar["close"])
-        if history and history[-1]["rid_days"] == settings.rid_days and len(history) == history.maxlen:
+        prior_rid_days = history[-1]["rid_days"] if history else -1
+        range_length = prior_rid_days + 1
+        if prior_rid_days >= settings.rid_days and len(history) >= range_length:
             prior_lower = history[-1]["rid_down"]
             if bar["close"] < min(bar["open"], prior_lower) and atr_value is not None and math.isfinite(atr_value):
                 fast_ema, slow_ema = fast.value, slow.value
                 if fast_ema is not None and slow_ema is not None and fast_ema < slow_ema:
-                    highest = max(bar["high"], max(prior["high"] for prior in history))
+                    range_bars = list(history)[-range_length:]
+                    highest = max(bar["high"], max(prior["high"] for prior in range_bars))
                     signals[day] = ShortEntry2Signal(
-                        bar["low"], highest, atr_value, settings.rid_days, prior_lower, float(fast_ema), float(slow_ema),
+                        bar["low"], highest, atr_value, prior_rid_days, prior_lower, float(fast_ema), float(slow_ema),
                     )
         history.append(bar)
     return signals

@@ -1629,7 +1629,10 @@ def test_short_entry2_daily_signal_uses_completed_rid(runner):
     changed = {**rows, str(end): {**rows[str(end)], "close": 98}}
     assert signals(changed)[str(end)].fast_ema == pytest.approx(signal.fast_ema - 2 / 21)
     assert signals(changed)[str(end)].slow_ema == pytest.approx(signal.slow_ema - 2 / 51)
-    assert not signals(rows, replace(settings, rid_days=4))
+    rows_with_higher_anchor = {**rows, "2025-11-18": {**rows["2025-11-18"], "high": 115}}
+    longer = signals(rows_with_higher_anchor, replace(settings, rid_days=4))[str(end)]
+    assert (longer.rid_days, longer.highest_high) == (5, 115)
+    assert not signals(rows, replace(settings, rid_days=6))
     assert not signals(rows, replace(settings, slow_ema_period=100))
     assert not signals(rows, replace(settings, slow_ema_period=20))
     for changes in ({"close": 100}, {"open": 98.5}):

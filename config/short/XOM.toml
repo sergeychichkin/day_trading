@@ -5,7 +5,7 @@ intraday_cache = "../../data/stock_history/stocks_2007_to_2026-11-27_sierra/XOM/
 daily_cache = "../../data/stock_history/stocks_2007_to_2026-11-27_sierra/XOM/eda08dcf6f27ded5-slots/replay/XOM/daily.json"
 
 [entry1]
-enabled = true
+enabled = false
 entry1_start_time = "09:30"
 entry1_end_time = "09:40"
 entry_atr_buffer = 0.3
@@ -31,7 +31,7 @@ slippage_floor = 0.01
 [exits]
 same_day_close = false
 next_session_open = false
-trailing_stop = true
+trailing_stop = false
 exit4 = false
 exit5 = true
 

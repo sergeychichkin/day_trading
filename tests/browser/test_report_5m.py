@@ -255,7 +255,7 @@ def test_short_entry2_report_shows_daily_order_and_fills(page, replay_files, tmp
     selector = page.get_by_role("combobox", name="Entry", exact=True)
     expect(selector.locator("option")).to_have_text(["Combined"])
     expect(page.locator("#parameters")).to_contain_text("EMA(20) < EMA(50)")
-    expect(page.locator("#execution")).to_contain_text("5 prior RID days")
+    expect(page.locator("#execution")).to_contain_text("at least 5 prior RID days")
     expect(page.locator("#execution")).not_to_contain_text("high-volume")
     expect(page.locator("#pending-entry")).to_contain_text("Pending sell stop")
     submitted = page.locator("#orders tbody tr").filter(has_text="Daily sell stop and fixed buy-to-cover stop")
