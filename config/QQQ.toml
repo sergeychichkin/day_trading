@@ -65,7 +65,7 @@ lookback = 4
 atr_multiplier = 0.25
 
 [exit5]
-lookback = 15
+lookback = 25
 atr_multiplier = 2.0
 
 [chart]

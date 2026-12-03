@@ -1101,9 +1101,7 @@ def _combined_summary_line(label, stats):
     open_note = "; open position" if stats.get("open_position") else ""
     return (
         f"{label}: {stats['trades']:,} closed trades; realized net P&L {dollars(stats['net_pnl'])}; "
-        f"win rate {win_rate}; profit factor {profit_factor}; commission {dollars(stats['commission'])}; "
-        f"slippage {dollars(stats['slippage'])}; adverse gap {dollars(stats['gap_slippage'])}; "
-        f"ambiguous {stats['ambiguous']:,}{open_note}."
+        f"win rate {win_rate}; profit factor {profit_factor}{open_note}."
     )
 
 

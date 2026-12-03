@@ -40,7 +40,7 @@ directly to change its settings. For example, in `config/QQQ.toml`, set
 max_days_in_rid_range = 4
 ```
 
-The managed replay runs the enabled entries through one shared account. The Executive Performance Summary and terminal output show **Combined** and contributions from the entry numbers that actually filled: closed trades, realized P&L, win rate, profit factor, costs, and ambiguity counts. A filled position still open at cutoff appears with its open-position status and contributes no realized P&L until it closes. Pending unfilled orders do not add entry rows.
+The managed replay runs the enabled entries through one shared account. The Executive Performance Summary and terminal output show **Combined** and contributions from the entry numbers that actually filled: closed trades, realized P&L, win rate, and profit factor. The HTML summary also shows costs and ambiguity counts. A filled position still open at cutoff appears with its open-position status and contributes no realized P&L until it closes. Pending unfilled orders do not add entry rows.
 
 The report opens on **Combined**. The **Entry** dropdown lists the same filled entries and filters the trade log, price charts, and order audit. The summary account totals, closed-balance chart, and drawdown chart still show the real Combined account.
 

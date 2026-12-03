@@ -196,15 +196,14 @@ def test_entry5_combined_respects_flat_account_and_active_orders(runner, entry5_
     lines = capsys.readouterr().out.splitlines()
     assert [line.split(":", 1)[0] for line in lines[:-1]] == (
         ["Combined"] if status == "pending" else ["Combined", "Entry 1"])
+    for line in lines[:-1]:
+        assert not any(label in line for label in ("commission", "slippage", "adverse gap", "ambiguous"))
     if status == "open":
         assert "open position" in lines[1]
         assert "win rate n/a; profit factor n/a" in lines[1]
     if status == "closed":
         assert f"realized net P&L -${abs(rows[0]['net_pnl']):,.2f}" in lines[1]
         assert "win rate 0.00%; profit factor 0.00" in lines[1]
-        for key, label in (("commission", "commission"), ("slippage", "slippage"), ("gap_slippage", "adverse gap")):
-            assert f"{label} ${rows[0][key]:,.2f}" in lines[1]
-        assert f"ambiguous {rows[0]['ambiguous']}" in lines[1]
     assert lines[-1] == str(output)
     embedded = output.read_text(encoding="utf-8").split('<script id="report-data" type="application/json">', 1)[1]
     assert combined_case(json.loads(embedded.split("</script>", 1)[0]))["entry_breakdown"] == rows
@@ -536,15 +535,18 @@ def test_ticker_run_rejects_invalid_requests(runner, tmp_path, monkeypatch, caps
 
 
 def test_config_defaults_and_validation(runner, tmp_path):
-    cfg = runner.load_settings(Path("config/SPY.toml"))
+    path = tmp_path / "settings.toml"
+    base = 'intraday_cache="cache.db"\ndaily_cache="daily.json"\n'
+    spy = 'ticker="SPY"\n' + base
+    path.write_text(spy, encoding="utf-8")
+    cfg = runner.load_settings(path)
     assert (runner.Entry2Settings().enabled, runner.Entry2Settings().entry_atr_buffer) == (False, 0.25)
     assert (cfg.entry.entry1_start_time, cfg.entry.entry1_end_time) == (time(9, 30), time(9, 40))
     assert runner.EntrySettings().entry_atr_buffer == 0.25
     assert (cfg.account.starting_balance, cfg.account.risk_pct, cfg.account.cash_cap) == (100000, 1, 1)
-    assert cfg.trailing_stop and not (cfg.same_day_close or cfg.next_session_open)
+    assert cfg.same_day_close and not (cfg.next_session_open or cfg.trailing_stop or cfg.exit4 or cfg.exit5)
     assert (cfg.chart.high_atr_multiplier, cfg.chart.low_atr_multiplier) == (0.25, 0.5)
-    assert cfg.intraday_cache == Path("data/spy_5m.sqlite3").resolve()
-    path = tmp_path / "settings.toml"
+    assert (cfg.intraday_cache, cfg.daily_cache) == (tmp_path / "cache.db", tmp_path / "daily.json")
     for custom, match in [
         ('[entry1]\nentry1_start_time="09:32"', "five-minute"),
         ('[entry1]\nentry1_end_time="09:25"', "window"),
@@ -553,10 +555,9 @@ def test_config_defaults_and_validation(runner, tmp_path):
         ('[exits]\nsame_day_close=false', "exit"),
         ('[chart]\nlow_atr_multiplier=-1', "negative"),
     ]:
-        path.write_text('ticker="SPY"\nintraday_cache="cache.db"\ndaily_cache="daily.json"\n' + custom, encoding="utf-8")
+        path.write_text(spy + custom, encoding="utf-8")
         with pytest.raises(ValueError, match=match):
             runner.load_settings(path)
-    base = 'intraday_cache="cache.db"\ndaily_cache="daily.json"\n'
     for key in ('', '\ncontract_id=true', '\ncontract_id=0', '\ncontract_id="5"', '\ncontract_id=756733'):
         path.write_text(base + f'ticker="IWM"{key}', encoding="utf-8")
         with pytest.raises(ValueError, match="contract_id"):
@@ -1445,17 +1446,17 @@ def test_daily_stop_candidates_use_completed_trigger_day_and_do_not_repeat(runne
     assert runner._daily_context(daily, end, rules, 0.01)[1]["2025-12-01"] == ()
 
 
-def test_managed_scenario_defaults_and_daily_enable_switches(runner, replay_files):
+@pytest.mark.parametrize("enabled_exit", ["trailing_stop", "exit4", "exit5"])
+def test_managed_scenario_defaults_and_daily_enable_switches(runner, replay_files, enabled_exit):
     _, _, config = replay_files
-    standard = runner.load_settings(Path("config/SPY.toml"))
-    assert (standard.trailing_stop, standard.exit4, standard.exit5) == (True, True, True)
-    assert (standard.exit3_max_holding_days, standard.exit4_settings, standard.exit5_settings) == (
+    inputs, _, _ = config.read_text(encoding="utf-8").partition("[exits]")
+    config.write_text(inputs + f"[exits]\nsame_day_close=false\n{enabled_exit}=true\n", encoding="utf-8")
+    settings = runner.load_settings(config)
+    assert [name for name in ("trailing_stop", "exit4", "exit5") if getattr(settings, name)] == [enabled_exit]
+    assert (settings.exit3_max_holding_days, settings.exit4_settings, settings.exit5_settings) == (
         9, runner.DailyStopSettings(4, 0.25), runner.DailyStopSettings(4, 0.25),
     )
-    legacy = replace(runner.load_settings(config), trailing_stop=True, same_day_close=False, next_session_open=False)
-    assert not legacy.exit4 and not legacy.exit5
-    for settings in (legacy, replace(legacy, trailing_stop=False, exit4=True), replace(legacy, trailing_stop=False, exit5=True)):
-        assert [case["id"] for case in runner.run(settings)["scenarios"]] == ["trailing_stop"]
+    assert [case["id"] for case in runner.run(settings)["scenarios"]] == ["trailing_stop"]
 
 
 def test_runner_applies_daily_raise_only_to_carried_position(runner, replay_files):
