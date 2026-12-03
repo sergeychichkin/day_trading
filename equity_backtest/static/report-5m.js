@@ -203,10 +203,18 @@ function drawEvents(month, lastMonth) {
             const intradayAdjustment = adjustment && (adjustment.source ?? 3) === 3;
             const trigger = adjustment && scopedBars.get(adjustment.candle_time);
             const hasPriorSignal = event.prior_signal_time != null;
-            const dailyClose = entryNumber(event) === 5 && event.time === starts.get(event.date)?.session.close_utc;
+            const dailySignal = entryNumber(event) === 5 || (shortReplay && entryNumber(event) === 2);
+            const dailyClose = dailySignal && event.time === starts.get(event.date)?.session.close_utc;
             const chartTime = hasPriorSignal || dailyClose ? event.time - STEP
                 : intradayAdjustment && trigger ? adjustment.candle_time : event.time;
             let detail = `${entryLabel(event)} · ${event.detail}`;
+            if (event.short_entry2_signal) {
+                const {rid_days, rid_lower, fast_ema, slow_ema, low, highest_high, atr} = event.short_entry2_signal;
+                const comparison = fast_ema < slow_ema ? " < " : " · ";
+                detail += ` ${rid_lower} after ${rid_days} RID days · Fast EMA ${fast_ema}${comparison}Slow EMA ${slow_ema}`
+                    + (fast_ema < slow_ema ? "" : " (fast below slow at calculation precision)")
+                    + ` · Breakdown low ${low} · Range and breakdown high ${highest_high} · Daily ATR(20) ${atr}`;
+            }
             if (event.activation_time != null && event.expiry_time != null) {
                 detail += ` · Eligible ${timestamp(event.activation_time)} ET · Expires ${timestamp(event.expiry_time)} ET`;
             }
@@ -752,8 +760,10 @@ function drawScenario() {
     const emaEntryActive = entry3Active || entry4Active;
     const managed = active.id === "trailing_stop";
     const firstWindow = entry1Active ? ` · Entry 1 ${shortReplay ? "bear" : "bull"} window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
-    const secondWindow = entry2Active ? ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
-        + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×` : "";
+    const secondWindow = !entry2Active ? "" : shortReplay
+        ? ` · Entry 2 at daily close · EMA(${shortEntry2.fast_ema_period}) < EMA(${shortEntry2.slow_ema_period}) · ${shortEntry2.rid_days} prior RID days`
+        : ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
+            + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×`;
     const entry3Start = entry3?.start_time ?? "09:30";
     const entry4Start = entry4?.start_time ?? entry3Start;
     const entry3Buffer = entry3?.entry_atr_buffer;
@@ -792,9 +802,10 @@ function drawScenario() {
     const entry3SameDay = entry3Active && entry3?.next_day_entry === false;
     const entry4SameDay = entry4Active && (entry4?.next_day_entry ?? entry3?.next_day_entry) === false;
     const sameDayLabel = entry3SameDay && entry4SameDay ? "Entries 3 and 4" : entry4SameDay ? "Entry 4" : "Entry 3";
-    const overnight = entry1Active || entry2Active || (entry3Active && !entry3SameDay) || (entry4Active && !entry4SameDay);
+    const overnight = entry1Active || (entry2Active && !shortReplay) || (entry3Active && !entry3SameDay) || (entry4Active && !entry4SameDay);
     const sameDay = entry3SameDay || entry4SameDay;
-    const overnightLabel = entry5Active ? "Overnight orders for Entries 1–4" : sameDay ? "Other working orders" : "Orders";
+    const overnightLabel = shortReplay && entry2Active ? "Entry 1 orders" : entry5Active
+        ? "Overnight orders for Entries 1–4" : sameDay ? "Other working orders" : "Orders";
     const expiry = (sameDay ? `${sameDayLabel} orders expire at the regular-session close. ` : "")
         + (overnight ? `${overnightLabel} expire at 09:35 ET the next NYSE session. ` : "");
     const exit3Scope = (emaEntryActive || entry5Active) && exit3Summary && (entry1Active || entry2Active)
@@ -802,14 +813,21 @@ function drawScenario() {
     get("parameters").textContent = `${c.start} through ${c.end}` + firstWindow
         + secondWindow + entry3Parameters + entry4Parameters + entry5Parameters
         + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
-    get("execution").textContent = (entry1Active ? entry1Execution : "") + (entry2Active
-        ? "Entry 2 requires prior-session daily volume strictly above its 20-session SMA, including that session. "
+    const entry2Execution = !entry2Active ? "" : shortReplay
+        ? `Entry 2 requires ${shortEntry2.rid_days} prior RID days, fast daily EMA(${shortEntry2.fast_ema_period}) below slow EMA(${shortEntry2.slow_ema_period}), `
+            + "and a daily bear closing strictly below the prior RID lower band. "
+            + `The sell stop is the breakdown low minus ${shortEntry2.entry_atr_buffer} × daily ATR(20), rounded down. `
+            + `The buy-to-cover stop is the highest high of the range and breakdown candle plus ${shortEntry2.stop_atr_buffer} × daily ATR(20), rounded up. `
+            + `The order starts at the next NYSE open and lasts ${count.format(shortEntry2.valid_sessions)} `
+            + `${shortEntry2.valid_sessions === 1 ? "session" : "sessions"}, expiring at the final regular close. `
+        : "Entry 2 requires prior-session daily volume strictly above its 20-session SMA, including that session. "
             + `It also requires a bullish five-minute candle in the prior-session window with volume above ${entry2.min_volume_ratio} × its 20-bar SMA, including that candle. `
             + "The prior session's final regular five-minute close must be above its Daily Upper. "
             + "Today's first five-minute candle must have a low above that Upper. The first eligible bear, including the opening candle, can submit once. "
             + `The buy stop is the higher of today's regular-session high through that bear plus ${entry2.entry_atr_buffer} × its five-minute ATR(20) `
             + "and the previous regular session's close, rounded up to the tick. "
-            + "The initial stop uses the previous session's Daily Upper. " : "")
+            + "The initial stop uses the previous session's Daily Upper. ";
+    get("execution").textContent = (entry1Active ? entry1Execution : "") + entry2Execution
         + entry3Execution + entry4Execution + emaOrderExecution + entry5Execution + tieRule + orderExecution(expiry)
         + (managed ? exit3Scope + (entry1Active || entry2Active ? exit3Summary : "") + dailyExitSummary : "");
     const stats = active.stats;
@@ -882,7 +900,7 @@ for (const item of summaryRows) {
 }
 get("scenario").value = active.id;
 get("ticker").textContent = data.ticker;
-const {entry, entry2, entry3, entry4, entry5, account} = data.settings;
+const {entry, entry2, entry3, entry4, entry5, account, short_entry2: shortEntry2} = data.settings;
 const c = data.coverage;
 get("coverage").textContent = `${count.format(c.signal_sessions)} signal sessions · ${count.format(c.signal_bars)} signal bars`
     + ` · ${count.format(c.warmup_bars)} ATR warmup bars · Published cache ${c.cache_start} through ${c.cache_end}`

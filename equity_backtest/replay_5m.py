@@ -121,6 +121,28 @@ class Entry5Settings:
 
 
 @dataclass(frozen=True)
+class ShortEntry2Settings:
+    enabled: bool = False
+    fast_ema_period: int = 20
+    slow_ema_period: int = 50
+    rid_days: int = 5
+    entry_atr_buffer: float = 0.25
+    stop_atr_buffer: float = 0.25
+    valid_sessions: int = 3
+
+
+@dataclass(frozen=True)
+class ShortEntry2Signal:
+    low: float
+    highest_high: float
+    atr: float
+    rid_days: int
+    rid_lower: float
+    fast_ema: float
+    slow_ema: float
+
+
+@dataclass(frozen=True)
 class Entry5Signal:
     high: float
     atr: float
@@ -170,6 +192,7 @@ class OrderEvent:
     prior_atr_close_ratio: float | None = None
     prior_fast_ema: float | None = None
     prior_slow_ema: float | None = None
+    short_entry2_signal: ShortEntry2Signal | None = None
 
 
 @dataclass(frozen=True)
@@ -408,6 +431,38 @@ def prepare_entry5(signal: Entry5Signal, session: Session, activation_time: int,
         return None, events, "cash_unavailable"
     order = PendingEntry(close, close - STEP, trigger, stop, shares, budget, activation_time, expiry_time, 5)
     events.append(order.event(close, "submitted", "Daily buy stop with fixed protective stop"))
+    return order, events, None
+
+
+def prepare_short_entry2(signal: ShortEntry2Signal, session: Session, activation_time: int, expiry_time: int,
+                         settings: ShortEntry2Settings, equity: float | Decimal,
+                         account: AccountSettings) -> tuple[PendingEntry | None, list[OrderEvent], str | None]:
+    close = session.close_utc
+    events = [OrderEvent(close, "signal", "Daily bear broke below RID", entry_number=2,
+                         short_entry2_signal=signal)]
+
+    def reject(reason, detail, trigger=None, stop=None, shares=None):
+        events.append(OrderEvent(close, "rejected", detail, trigger, stop, shares, entry_number=2))
+        return None, events, reason
+
+    tick = Fraction(str(account.tick_size))
+    atr = Fraction(str(signal.atr))
+    raw_trigger = Fraction(str(signal.low)) - Fraction(str(settings.entry_atr_buffer)) * atr
+    raw_stop = Fraction(str(signal.highest_high)) + Fraction(str(settings.stop_atr_buffer)) * atr
+    trigger = float((raw_trigger // tick) * tick) if raw_trigger > 0 else 0
+    if trigger <= 0:
+        return reject("invalid_trigger", "Buffered breakdown low must round to a positive sell-stop price")
+    try:
+        stop = float(math.ceil(raw_stop / tick) * tick)
+    except OverflowError:
+        return reject("invalid_stop", "Buffered range high is outside the supported cover-stop price range", trigger)
+    if not trigger < stop:
+        return reject("invalid_stop", "The initial buy-to-cover stop must be above the sell trigger", trigger, stop)
+    shares, budget = _size(trigger, stop, equity, account, "short")
+    if not shares:
+        return reject("cash_unavailable", "Position rounds to zero shares", trigger, stop, shares)
+    order = PendingEntry(close, close - STEP, trigger, stop, shares, budget, activation_time, expiry_time, 2, "short")
+    events.append(order.event(close, "submitted", "Daily sell stop and fixed buy-to-cover stop"))
     return order, events, None
 
 

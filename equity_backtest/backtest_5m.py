@@ -20,12 +20,13 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .execution import WilderATR, commission
+from .indicators import RID_MAX_SESSIONS
 from .market_time import NEW_YORK
 from .performance import closed_trade_stats, entry_breakdown
 from .replay_5m import (
     AccountSettings, Direction, Entry2Settings, Entry3Prior, Entry3Settings, Entry4Prior, Entry4Settings,
-    Entry5Settings, Entry5Signal, EntrySettings, StopCandidate, prepare_entry5,
-    qualify_entry2_prior, replay_day, session_vwap_totals,
+    Entry5Settings, Entry5Signal, EntrySettings, ShortEntry2Settings, ShortEntry2Signal, StopCandidate, prepare_entry5,
+    prepare_short_entry2, qualify_entry2_prior, replay_day, session_vwap_totals,
 )
 from .report_5m import _validate_windows_output_name
 from .report_data import daily_report_snapshot, stock_earnings_dates
@@ -79,6 +80,7 @@ class BacktestSettings:
     entry4: Entry4Settings = Entry4Settings()
     entry5: Entry5Settings = Entry5Settings()
     direction: Direction = "long"
+    short_entry2: ShortEntry2Settings = ShortEntry2Settings()
 
     @property
     def managed_entry2(self) -> bool:
@@ -94,7 +96,8 @@ class BacktestSettings:
 
     @property
     def managed_entries(self) -> list[int]:
-        enabled = ((1, self.entry.enabled), (2, self.managed_entry2), (3, self.managed_entry3),
+        entry2_enabled = self.short_entry2.enabled if self.direction == "short" else self.managed_entry2
+        enabled = ((1, self.entry.enabled), (2, entry2_enabled), (3, self.managed_entry3),
                    (4, self.managed_entry4), (5, self.entry5.enabled))
         return [number for number, active in enabled if active]
 
@@ -263,6 +266,33 @@ def _cache_paths(data: dict, path: Path) -> tuple[Path, Path]:
     return inputs[0], inputs[1]
 
 
+def _settings_short_entry2(data: dict) -> ShortEntry2Settings:
+    short_keys = {field.name for field in fields(ShortEntry2Settings)}
+    old_only = {field.name for field in fields(Entry2Settings)} - short_keys
+    section = data.get("entry2", {})
+    if isinstance(section, dict) and old_only & section.keys():
+        if _settings_entry2(data).enabled:
+            raise ValueError("entry2: Short Entry 2 requires the daily RID and EMA settings, not long Entry 2 settings.")
+        return ShortEntry2Settings()  # Earlier short configs could contain a disabled long Entry 2 table.
+    values = _table(data, "entry2", short_keys)
+    for key in ("fast_ema_period", "slow_ema_period", "valid_sessions"):
+        if key in values:
+            values[key] = _days(values[key], f"entry2.{key}")
+    for key in ("entry_atr_buffer", "stop_atr_buffer"):
+        if key in values:
+            values[key] = _numeric(values[key], f"entry2.{key}")
+            if values[key] < 0:
+                raise ValueError(f"entry2.{key} must be nonnegative.")
+    entry = ShortEntry2Settings(**values)
+    if type(entry.enabled) is not bool:
+        raise ValueError("entry2.enabled must be a boolean.")
+    if type(entry.rid_days) is not int or not 0 <= entry.rid_days < RID_MAX_SESSIONS:
+        raise ValueError(f"entry2.rid_days must be an integer from 0 to {RID_MAX_SESSIONS - 1}.")
+    if entry.fast_ema_period >= entry.slow_ema_period:
+        raise ValueError("entry2.fast_ema_period must be less than entry2.slow_ema_period.")
+    return entry
+
+
 def _parse_settings(data: dict, path: Path) -> BacktestSettings:
     if "extends" in data:
         raise ValueError(f"{path}: extends is no longer supported; put the settings directly in this TOML.")
@@ -310,7 +340,9 @@ def _parse_settings(data: dict, path: Path) -> BacktestSettings:
     exit3 = _table(data, "exit3", ["max_holding_days"])
     settings = BacktestSettings(
         ticker, *inputs, entry, account, chart=ChartSettings(**chart), contract_id=contract_id,
-        entry2=_settings_entry2(data), entry3=_settings_entry3(data), entry4=_settings_entry4(data),
+        entry2=Entry2Settings() if direction == "short" else _settings_entry2(data),
+        short_entry2=_settings_short_entry2(data) if direction == "short" else ShortEntry2Settings(),
+        entry3=_settings_entry3(data), entry4=_settings_entry4(data),
         entry5=_settings_entry5(data), direction=direction,
         exit3_max_holding_days=_days(exit3.get("max_holding_days", 9), "exit3.max_holding_days"),
         exit4_settings=_daily_stop_settings(data, "exit4"),
@@ -326,7 +358,11 @@ def _validate_direction(settings: BacktestSettings) -> None:
     if settings.direction == "short" and any(
         entry.enabled for entry in (settings.entry2, settings.entry3, settings.entry4, settings.entry5)
     ):
-        raise ValueError("Short replay supports only Entry 1; disable Entries 2–5 in the short settings.")
+        raise ValueError("Short replay supports only Entries 1 and 2; disable Entries 3–5 in the short settings.")
+    if settings.direction == "short" and settings.short_entry2.enabled and not (
+        settings.trailing_stop or settings.exit4 or settings.exit5
+    ):
+        raise ValueError("Short entry2 requires at least one managed exit (Exit 3, 4, or 5).")
 
 
 def _positive(value):
@@ -426,6 +462,41 @@ class _ExactDailyEMA:
         self.numerator = self.numerator * factor + 2 * difference
         self.weight *= factor
         return turned_green
+
+
+def _short_entry2_signals(snapshot: dict, end: date, settings: ShortEntry2Settings) -> dict[str, ShortEntry2Signal]:
+    bars = {row["time"]: row for row in snapshot["bars"]}
+    end_date = end.isoformat()
+    fast = _ExactDailyEMA(settings.fast_ema_period)
+    slow = _ExactDailyEMA(settings.slow_ema_period)
+    atr = WilderATR(20)
+    history = deque(maxlen=settings.rid_days + 1)
+    signals = {}
+    for day in snapshot["session_dates"]:
+        if day > end_date:
+            break
+        bar = bars.get(day)
+        if bar is None:
+            fast.reset()
+            slow.reset()
+            atr = WilderATR(20)
+            history.clear()
+            continue
+        close = Fraction(str(bar["close"]))
+        fast.update(close)
+        slow.update(close)
+        atr_value = atr.update_prices(bar["high"], bar["low"], bar["close"])
+        if history and history[-1]["rid_days"] == settings.rid_days and len(history) == history.maxlen:
+            prior_lower = history[-1]["rid_down"]
+            if bar["close"] < min(bar["open"], prior_lower) and atr_value is not None and math.isfinite(atr_value):
+                fast_ema, slow_ema = fast.value, slow.value
+                if fast_ema is not None and slow_ema is not None and fast_ema < slow_ema:
+                    highest = max(bar["high"], max(prior["high"] for prior in history))
+                    signals[day] = ShortEntry2Signal(
+                        bar["low"], highest, atr_value, settings.rid_days, prior_lower, float(fast_ema), float(slow_ema),
+                    )
+        history.append(bar)
+    return signals
 
 
 def _daily_context(daily, end, rules, tick_size, *, entry3: Entry3Settings | None = None,
@@ -675,6 +746,7 @@ def _wire(settings):
     data = asdict(settings)
     if settings.direction == "long":
         data.pop("direction")
+        data.pop("short_entry2")
     exact = {}
     for key, value in data["account"].items():
         if isinstance(value, Decimal):
@@ -887,6 +959,26 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         daily_chart = daily_report_snapshot(daily, daily_cutoff, signal_days[0].date, days[-1].date,
                                             ema_period=settings.chart.daily_ema_period,
                                             atr_sma_period=settings.chart.daily_atr_sma_period)
+        short_entry2 = settings.short_entry2
+        short_entry2_signals = {}
+        if short and short_entry2.enabled:
+            first_signal_day = signal_days[0].date.isoformat()
+            short_entry2_signals = {day: signal for day, signal in _short_entry2_signals(
+                daily_chart, signal_end, short_entry2,
+            ).items() if day >= first_signal_day}
+        short_entry2_calendar = calendar
+        if short_entry2_signals:
+            last_signal_day = date.fromisoformat(max(short_entry2_signals))
+            last_signal_index = next(i for i, session in enumerate(calendar) if session.date == last_signal_day)
+            remaining = len(calendar) - last_signal_index - 1
+            if remaining < short_entry2.valid_sessions:
+                try:
+                    horizon = last + timedelta(days=3 * (short_entry2.valid_sessions - remaining) + 14)
+                    short_entry2_calendar = calendar + sessions(last + timedelta(days=1), horizon)
+                except (ValueError, OverflowError) as exc:
+                    raise ValueError("entry2.valid_sessions extends beyond the supported NYSE calendar.") from exc
+                if len(short_entry2_calendar) - last_signal_index - 1 < short_entry2.valid_sessions:
+                    raise ValueError("entry2.valid_sessions extends beyond the supported NYSE calendar.")
         rid_days_by_date = {bar["time"]: bar["rid_days"] for bar in daily_chart["bars"]}
         session_dates = daily_chart["session_dates"]
         previous_session = dict(zip(session_dates[1:], session_dates))
@@ -949,7 +1041,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                     if not case["equity"]:
                         _point(case["equity"], session.open_utc, equity)
                     trailing = mode == "trailing_stop"
-                    use_entry2 = (2 in case["entry_numbers"]
+                    use_entry2 = (not short and 2 in case["entry_numbers"]
                                   and prior_rid_days <= settings.entry2.max_days_in_rid_range)
                     use_entry3 = 3 in case["entry_numbers"]
                     use_entry4 = 4 in case["entry_numbers"]
@@ -976,16 +1068,28 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                                         and prior_rid_days <= settings.entry.max_days_in_rid_range),
                         direction=settings.direction,
                     )
-                    if (5 in case["entry_numbers"] and day in entry5_signals
-                            and rid_days_by_date.get(day, 0) <= settings.entry5.max_days_in_rid_range
-                            and result.position is None and result.pending_entry is None):
-                        close_equity = equity + sum(trade.pnl for trade in result.completed_trades)
-                        order, events, reason = prepare_entry5(
-                            entry5_signals[day], session, entry5_calendar[i + 1].open_utc,
-                            entry5_calendar[i + 3].close_utc, settings.entry5, close_equity, settings.account,
-                        )
-                        skips = {**result.skip_reasons, 5: reason} if reason else result.skip_reasons
-                        result = replace(result, pending_entry=order, events=result.events + events, skip_reasons=skips)
+                    if result.position is None and result.pending_entry is None:
+                        daily_entry = None
+                        if 2 in case["entry_numbers"] and day in short_entry2_signals:
+                            daily_entry = 2
+                            prepare, signal, daily_calendar, rules, validity = (
+                                prepare_short_entry2, short_entry2_signals[day], short_entry2_calendar,
+                                short_entry2, short_entry2.valid_sessions,
+                            )
+                        elif (5 in case["entry_numbers"] and day in entry5_signals
+                              and rid_days_by_date.get(day, 0) <= settings.entry5.max_days_in_rid_range):
+                            daily_entry = 5
+                            prepare, signal, daily_calendar, rules, validity = (
+                                prepare_entry5, entry5_signals[day], entry5_calendar, settings.entry5, 3,
+                            )
+                        if daily_entry is not None:
+                            close_equity = equity + sum(trade.pnl for trade in result.completed_trades)
+                            order, events, reason = prepare(
+                                signal, session, daily_calendar[i + 1].open_utc, daily_calendar[i + validity].close_utc,
+                                rules, close_equity, settings.account,
+                            )
+                            skips = {**result.skip_reasons, daily_entry: reason} if reason else result.skip_reasons
+                            result = replace(result, pending_entry=order, events=result.events + events, skip_reasons=skips)
                     pending_entries[case_id] = result.pending_entry
                     positions[case_id] = result.position
                     if session.date == signal_end:
@@ -1008,7 +1112,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                             case["skips_by_entry"][str(number)][reason] += 1
                     for event in result.events:
                         record = {**asdict(event), "date": _ny_date(event.time)}
-                        if event.entry_number == 5 and event.action == "submitted":
+                        if (event.entry_number == 5 or (short and event.entry_number == 2)) and event.action == "submitted":
                             record.update(activation_time=result.pending_entry.activation_time,
                                           expiry_time=result.pending_entry.expiry_time)
                         if event.adjustment is None:
@@ -1021,6 +1125,8 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                             del record["prior_atr_close_ratio"]
                         if event.prior_fast_ema is None:
                             del record["prior_fast_ema"], record["prior_slow_ema"]
+                        if event.short_entry2_signal is None:
+                            del record["short_entry2_signal"]
                         case["events"].append(record)
                     for trade in result.completed_trades:
                         if trade.exit_time > session.close_utc:
@@ -1030,7 +1136,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
                         entry_date = _ny_date(trade.entry_time)
                         exit_date = _ny_date(trade.exit_time)
                         signal_date = _ny_date(trade.signal_time)
-                        if trade.entry_number == 5:
+                        if trade.entry_number == 5 or (short and trade.entry_number == 2):
                             reference_day = days[session_index[signal_date] + 1].date.isoformat()
                         elif trade.entry_number in (3, 4):
                             reference_day = _ny_date(trade.bear_time)

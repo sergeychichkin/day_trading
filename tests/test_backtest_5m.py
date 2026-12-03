@@ -513,9 +513,9 @@ def test_short_cli_has_independent_settings_and_paths(runner, replay_files, tmp_
     assert runner.main(["--short", "--output", "missing.html"]) == 1
     assert "common.toml" in capsys.readouterr().err
     assert not short_path.exists() and not Path("missing.html").exists()
-    template.write_text("[entry2]\nenabled=true\n", encoding="utf-8")
+    template.write_text("[entry3]\nenabled=true\n", encoding="utf-8")
     assert runner.main(["SPY", "--short", "--output", "invalid.html"]) == 1
-    assert "only Entry 1" in capsys.readouterr().err
+    assert "only Entries 1 and 2" in capsys.readouterr().err
     assert not short_path.exists() and not Path("invalid.html").exists()
     template.write_text("[entry1]\nentry_atr_buffer=0.65\n", encoding="utf-8")
     assert runner.main(["--short", "--config", str(long_path)]) == 1
@@ -1574,6 +1574,178 @@ def test_short_open_position_mark_has_directional_pnl(runner):
                             Decimal(100), Decimal(100), direction="short")
     assert runner._position_mark(position, session, 98)["unrealized_pnl"] == 399
     assert runner._position_mark(position, session, 103)["unrealized_pnl"] == -601
+
+
+def test_short_entry2_config(runner, replay_files):
+    _, _, path = replay_files
+    legacy = path.read_text(encoding="utf-8")
+    path.write_text('direction="short"\n' + legacy, encoding="utf-8")
+    entry = runner.load_settings(path).short_entry2
+    assert (entry.enabled, entry.fast_ema_period, entry.slow_ema_period, entry.rid_days,
+            entry.entry_atr_buffer, entry.stop_atr_buffer, entry.valid_sessions) == (False, 20, 50, 5, .25, .25, 3)
+    for setting in ("enabled=1", "fast_ema_period=0", "slow_ema_period=20", "rid_days=25", "rid_days=true",
+                    "entry_atr_buffer=-1", "stop_atr_buffer=inf", "valid_sessions=0"):
+        path.write_text('direction="short"\n' + legacy + "[entry2]\n" + setting, encoding="utf-8")
+        with pytest.raises(ValueError, match="entry2"):
+            runner.load_settings(path)
+    path.write_text('direction="short"\n' + legacy +
+                    "[entry2]\nenabled=false\nstart_time='11:00'\nmin_volume_ratio=7\n", encoding="utf-8")
+    assert not runner.load_settings(path).short_entry2.enabled
+    path.write_text(legacy + "[entry2]\nenabled=true\nmin_volume_ratio=7\n", encoding="utf-8")
+    entry = runner.load_settings(path).entry2
+    assert entry.enabled and entry.min_volume_ratio == 7
+
+
+def short_entry2_daily_rows():
+    end = date(2025, 11, 26)
+    days = [str(session.date) for session in sessions(date(2025, 8, 1), end)]
+    rows = {}
+    for index, day in enumerate(days[:-7]):
+        close = 120 + (len(days) - index) * .3
+        rows[day] = {"time": day, "open": close, "high": close + 1, "low": close - 1,
+                     "close": close, "volume": 100}
+    for day in days[-7:-1]:
+        rows[day] = {"time": day, "open": 105, "high": 110, "low": 100, "close": 105, "volume": 100}
+    rows[days[-3]]["high"] = 114
+    rows[days[-1]] = {"time": days[-1], "open": 105, "high": 109, "low": 98, "close": 99, "volume": 100}
+    return rows
+
+
+def test_short_entry2_daily_signal_uses_completed_rid(runner):
+    from equity_backtest.report_data import daily_report_snapshot
+
+    end = date(2025, 11, 26)
+    settings = runner.ShortEntry2Settings(enabled=True)
+
+    def signals(rows, setup=settings):
+        snapshot = daily_report_snapshot(rows, None, end, end, ema_period=50, atr_sma_period=60)
+        return runner._short_entry2_signals(snapshot, end, setup)
+
+    rows = short_entry2_daily_rows()
+    signal, = signals(rows).values()
+    assert list(signals(rows)) == [str(end)]
+    assert (signal.low, signal.highest_high, signal.rid_lower, signal.rid_days) == (98, 114, 100, 5)
+    assert signal.fast_ema < signal.slow_ema
+    changed = {**rows, str(end): {**rows[str(end)], "close": 98}}
+    assert signals(changed)[str(end)].fast_ema == pytest.approx(signal.fast_ema - 2 / 21)
+    assert signals(changed)[str(end)].slow_ema == pytest.approx(signal.slow_ema - 2 / 51)
+    assert not signals(rows, replace(settings, rid_days=4))
+    assert not signals(rows, replace(settings, slow_ema_period=100))
+    assert not signals(rows, replace(settings, slow_ema_period=20))
+    for changes in ({"close": 100}, {"open": 98.5}):
+        assert not signals({**rows, str(end): {**rows[str(end)], **changes}})
+    del rows["2025-11-25"]
+    assert not signals(rows)
+
+
+def test_short_entry2_order_counts_nyse_sessions(runner, replay_files):
+    store, daily, config = replay_files
+    signal, friday, monday, tuesday = sessions(date(2025, 11, 26), date(2025, 12, 2))
+    with store._connection(write=True) as db:
+        db.execute("DELETE FROM metadata WHERE key='verified_contiguous_start'")
+    store.record(tuesday, "complete", tape(day=tuesday.date)[1])
+    store.set_target(tuesday.date)
+    with store._connection(write=True) as db:
+        db.execute("INSERT INTO metadata VALUES ('verified_contiguous_start', '2025-11-25')")
+    rows = short_entry2_daily_rows()
+    rows[str(signal.date)].update(upper=110, lower=103)
+    daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
+    config.write_text('direction="short"\n' + config.read_text(encoding="utf-8") +
+                      "trailing_stop=true\n[entry1]\nenabled=false\n[entry2]\nenabled=true\n", encoding="utf-8")
+    settings = runner.load_settings(config)
+
+    def short_case(end, setup=settings):
+        return combined_case(runner.run(setup, signal.date, end))
+
+    cutoff = short_case(signal.date)
+    assert cutoff["entry_numbers"] == [2]
+    assert cutoff["entry_breakdown"] == []
+    assert cutoff["pending_entry"]["expiry_time"] == tuesday.close_utc
+    submitted = cutoff["events"][-1]
+    assert (submitted["activation_time"], submitted["expiry_time"], submitted["time"]) == (
+        friday.open_utc, tuesday.close_utc, signal.close_utc,
+    )
+    audit = cutoff["events"][0]["short_entry2_signal"]
+    assert (audit["low"], audit["highest_high"], audit["rid_lower"], audit["rid_days"]) == (98, 114, 100, 5)
+    assert audit["atr"] > 0 and audit["fast_ema"] < audit["slow_ema"]
+    assert [event["action"] for event in short_case(monday.date)["events"]] == ["signal", "submitted", "activated"]
+    short_lifetime = replace(settings, short_entry2=replace(settings.short_entry2, valid_sessions=1))
+    assert short_case(signal.date, short_lifetime)["pending_entry"]["expiry_time"] == friday.close_utc
+    longer_lifetime = replace(settings, short_entry2=replace(settings.short_entry2, valid_sessions=4))
+    wednesday, = sessions(date(2025, 12, 3), date(2025, 12, 3))
+    assert short_case(signal.date, longer_lifetime)["pending_entry"]["expiry_time"] == wednesday.close_utc
+    expired = short_case(tuesday.date)
+    assert expired["pending_entry"] is None
+    assert (expired["events"][-1]["action"], expired["events"][-1]["time"]) == ("expired", tuesday.close_utc)
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=120,low=80 WHERE time=?", (tuesday.close_utc - 300,))
+    filled = short_case(tuesday.date)
+    trade, = filled["trades"]
+    assert (trade["entry_number"], trade["entry_time"], trade["prior_daily"]["date"]) == (
+        2, tuesday.close_utc - 300, str(signal.date),
+    )
+    assert filled["entry_breakdown"][0]["entry_number"] == 2
+
+
+@pytest.mark.parametrize("entry1_fills", [False, True])
+def test_short_entry2_waits_for_flat_account(runner, replay_files, entry1_fills):
+    store, daily, config = replay_files
+    day = date(2025, 11, 26)
+    session, = sessions(day, day)
+    rows = short_entry2_daily_rows()
+    rows[str(day)].update(upper=110, lower=99)
+    daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
+    config.write_text('direction="short"\n' + config.read_text(encoding="utf-8") +
+                      "trailing_stop=true\n[entry2]\nenabled=true\n", encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.executemany("UPDATE bars SET open=?,high=?,low=?,close=?,wap=? WHERE time=?", [
+            (100, 101, 97.9, 98, 98.5, session.open_utc),
+            (98, 100, 97.9, 99.5, 98.8, session.open_utc + 300),
+        ])
+        if entry1_fills:
+            db.execute("UPDATE bars SET low=90 WHERE time=?", (session.open_utc + 600,))
+    settings = runner.load_settings(config)
+    case = combined_case(runner.run(settings, day, day))
+    assert case["entry_numbers"] == [1, 2]
+    held = case["open_position"] if entry1_fills else case["pending_entry"]
+    assert held["entry_number"] == 1
+    assert not [event for event in case["events"] if event["entry_number"] == 2]
+    flat = replace(settings, entry=replace(settings.entry, enabled=False))
+    assert combined_case(runner.run(flat, day, day))["pending_entry"]["entry_number"] == 2
+
+
+def test_short_entry2_working_order_survives_later_daily_breakdown(runner, replay_files):
+    store, daily, config = replay_files
+    signal, friday = sessions(date(2025, 11, 26), date(2025, 11, 28))
+    rows = short_entry2_daily_rows()
+    rows["2025-11-25"].update(open=114, close=114, high=116)
+    rows[str(friday.date)] = {"time": str(friday.date), "open": 99, "high": 105, "low": 94,
+                             "close": 95, "volume": 100, "upper": 108, "lower": 98}
+    daily.write_text(json.dumps({**DAILY_ID, "bars": list(rows.values())}), encoding="utf-8")
+    config.write_text('direction="short"\n' + config.read_text(encoding="utf-8") +
+                      "trailing_stop=true\n[entry2]\nenabled=true\nrid_days=0\n",
+                      encoding="utf-8")
+    with store._connection(write=True) as db:
+        db.executemany("UPDATE bars SET open=?,high=?,low=?,close=?,wap=? WHERE time=?", [
+            (99, 100, 97.8, 97.9, 97.85, friday.open_utc),
+            (97.9, 99.5, 97.8, 98.5, 98, friday.open_utc + 300),
+        ])
+    settings = runner.load_settings(config)
+    data = runner.run(settings, signal.date, friday.date)
+    signals = runner._short_entry2_signals(data["daily_chart"], friday.date, settings.short_entry2)
+    assert set(signals) >= {str(signal.date), str(friday.date)}
+    case = combined_case(data)
+    assert [(event["action"], event["date"]) for event in case["events"]] == [
+        ("signal", str(signal.date)), ("submitted", str(signal.date)), ("activated", str(friday.date)),
+    ]
+    assert case["pending_entry"]["trigger"] == case["events"][1]["trigger"]
+    without_entry2 = replace(settings, short_entry2=replace(settings.short_entry2, enabled=False))
+    assert combined_case(runner.run(without_entry2, signal.date, friday.date))["pending_entry"]["entry_number"] == 1
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET low=80 WHERE time=?", (friday.open_utc,))
+    short_position = combined_case(runner.run(settings, signal.date, friday.date))
+    assert short_position["open_position"]["entry_number"] == 2
+    assert not [event for event in short_position["events"] if event["entry_number"] == 1]
 
 
 def test_short_rid_filter_uses_previous_session(runner, replay_files):

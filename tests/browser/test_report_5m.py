@@ -6,6 +6,7 @@ from playwright.sync_api import expect
 
 from tests.test_backtest_5m import (
     combined_case, entry3_daily_rows, entry4_daily_rows, entry5_replay_files, replay_files, seed_entry2_daily_volume,
+    short_entry2_daily_rows,
 )
 
 
@@ -231,6 +232,52 @@ def test_short_offline_report_labels_sell_and_cover(page, replay_files, tmp_path
     page.reload()
     expect(page.locator("#open-position")).to_contain_text("Open short position")
     expect(page.locator("#open-position")).to_contain_text("Buy-to-cover stop")
+
+
+def test_short_entry2_report_shows_daily_order_and_fills(page, replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.history_5m import sessions
+    from equity_backtest.report_5m import write_report
+
+    store, daily, config = replay_files
+    signal, friday = sessions(date(2025, 11, 26), date(2025, 11, 28))
+    snapshot = json.loads(daily.read_bytes())
+    snapshot["bars"] = list(short_entry2_daily_rows().values())
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    config.write_text('direction="short"\n' + config.read_text(encoding="utf-8") +
+                      "trailing_stop=true\n[entry1]\nenabled=false\n[entry2]\nenabled=true\n", encoding="utf-8")
+    settings = load_settings(config)
+    output = tmp_path / "short-entry2-pending.html"
+    write_report(output, run(settings, signal.date, signal.date))
+    capture_price(page)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    selector = page.get_by_role("combobox", name="Entry", exact=True)
+    expect(selector.locator("option")).to_have_text(["Combined"])
+    expect(page.locator("#parameters")).to_contain_text("EMA(20) < EMA(50)")
+    expect(page.locator("#execution")).to_contain_text("5 prior RID days")
+    expect(page.locator("#execution")).not_to_contain_text("high-volume")
+    expect(page.locator("#pending-entry")).to_contain_text("Pending sell stop")
+    submitted = page.locator("#orders tbody tr").filter(has_text="Daily sell stop and fixed buy-to-cover stop")
+    expect(submitted).to_contain_text("Eligible Nov 28, 2025, 09:30 ET")
+    expect(submitted).to_contain_text("Expires Dec 2, 2025, 16:00 ET")
+    qualification = page.locator("#orders tbody tr").filter(has_text="Daily bear broke below RID")
+    expect(qualification).to_contain_text("Breakdown low 98")
+    expect(qualification).to_contain_text("Daily ATR(20)")
+    expect(qualification).to_contain_text("Range and breakdown high 114")
+    assert page.evaluate("spyMarkers.find(marker => marker.text === 'Entry 2 signal').time") == signal.close_utc - 300
+
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET high=125,low=80 WHERE time=?", (friday.open_utc,))
+    output = tmp_path / "short-entry2-closed.html"
+    write_report(output, run(settings, signal.date, friday.date))
+    page.goto(output.as_uri())
+    expect(selector.locator("option")).to_have_text(["Combined", "Entry 2"])
+    selector.select_option("entry2")
+    expect(page.locator("#trades tbody tr")).to_have_count(1)
+    markers = page.evaluate("spyMarkers.map(marker => marker.text)")
+    assert "Sell short" in markers and any(text.startswith("Buy to cover") for text in markers)
+    expect(page.locator("#pending-entry")).to_be_empty()
 
 
 @pytest.mark.parametrize("expires_at_close", [False, True])

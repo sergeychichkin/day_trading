@@ -98,7 +98,7 @@ Short runs use `config/short/<TICKER>.toml` and write a separate report with
 [`config/short/common.toml`](config/short/common.toml) into a standalone ticker
 file and points it at the existing verified caches. Edit that file to tune the
 short strategy. A custom `--config` can select the short strategy by declaring
-`direction = "short"`. Short mode supports Entry 1 only.
+`direction = "short"`. Short mode supports Entries 1 and 2.
 
 In the configured window, a bearish candle must close below Daily Lower.
 Session VWAP must confirm below Lower and still be below it at the first
@@ -120,6 +120,39 @@ Short P&L is the sale price minus the cover price, times shares, less costs.
 The cash cap limits gross exposure, and short proceeds do not expand buying
 power. The model does not simulate borrow availability or fees, short-sale
 restrictions, or margin calls.
+
+### Short Entry 2: Daily RID breakdown
+
+Enable it in the standalone short ticker TOML:
+
+```toml
+[entry2]
+enabled = true
+fast_ema_period = 20
+slow_ema_period = 50
+rid_days = 5
+entry_atr_buffer = 0.25
+stop_atr_buffer = 0.25
+valid_sessions = 3
+```
+
+- The completed breakdown candle must be bearish and close strictly below the
+  previous session's RID lower band. The previous session's **Daily RID Days**
+  must equal `rid_days`; the anchor candle counts as `0`. Fast daily EMA must
+  be strictly below slow daily EMA, both including the breakdown close.
+- At the close, if the short account is flat and has no working entry order,
+  submit a sell stop at the breakdown low minus `entry_atr_buffer × daily
+  Wilder ATR(20)`, rounded down. The initial buy-to-cover stop is the highest
+  actual high of the RID range (including its anchor) and the breakdown candle
+  plus `stop_atr_buffer ×` the same ATR, rounded up.
+- Use Short Entry 1's sizing. The sell stop activates at the next NYSE open
+  and expires at the close of the last of the next `valid_sessions` trading
+  sessions. An early close counts as a full session for expiry. Later setups
+  cannot replace a working order.
+- The managed short replay uses the enabled mirrored Exits 3–5 for both
+  entries. The optional same-day-close and next-session-open comparisons still
+  use only Entry 1. The order audit shows the prior RID count and both EMAs;
+  once Entry 2 fills, it appears in the report breakdown and Entry selector.
 
 ### Entry 2
 

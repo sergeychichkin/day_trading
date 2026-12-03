@@ -5,6 +5,15 @@ entry1_end_time = "09:40"
 entry_atr_buffer = 0.3
 max_days_in_rid_range = 24
 
+[entry2]
+enabled = false
+fast_ema_period = 20
+slow_ema_period = 50
+rid_days = 5
+entry_atr_buffer = 0.25
+stop_atr_buffer = 0.25
+valid_sessions = 3
+
 [account]
 starting_balance = 100000
 risk_pct = 1

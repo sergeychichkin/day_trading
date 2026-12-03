@@ -89,6 +89,31 @@ def test_short_trigger_rounds_a_sub_tick_low_down(replay):
     assert reason is None and order.trigger == 99.69
 
 
+def test_prepare_short_entry2_rounds_prices_and_sizes(replay):
+    signal_day, first, second, last = sessions(date(2025, 11, 26), date(2025, 12, 2))
+    signal = replay.ShortEntry2Signal(98.01, 108.01, 2.02, 5, 100, 102, 104)
+    settings = replay.ShortEntry2Settings(enabled=True)
+    account = replay.AccountSettings()
+    order, events, reason = replay.prepare_short_entry2(
+        signal, signal_day, first.open_utc, last.close_utc, settings, 100000, account,
+    )
+    assert reason is None
+    assert (order.entry_number, order.direction, order.trigger, order.stop, order.shares) == (2, "short", 97.50, 108.52, 90)
+    assert (order.signal_time, order.activation_time, order.expiry_time) == (
+        signal_day.close_utc, first.open_utc, last.close_utc,
+    )
+    assert [(event.action, event.time) for event in events] == [
+        ("signal", signal_day.close_utc), ("submitted", signal_day.close_utc),
+    ]
+    different, _, _ = replay.prepare_short_entry2(
+        signal, signal_day, first.open_utc, second.close_utc, replace(settings, stop_atr_buffer=0), 100000, account,
+    )
+    assert (different.trigger, different.stop) == (97.50, 108.01)
+    assert replay.prepare_short_entry2(
+        signal, signal_day, first.open_utc, last.close_utc, replace(settings, entry_atr_buffer=100), 100000, account,
+    )[2] == "invalid_trigger"
+
+
 @pytest.mark.parametrize(("mode", "reference", "reason"), [
     ("same_day_close", 95, "same_day_close"),
     ("next_session_open", 96, "next_session_open"),
@@ -111,11 +136,12 @@ def test_short_legacy_covers_profitably(replay, mode, reference, reason):
     assert result.mae_r == pytest.approx(2.01 / 5.01)
 
 
-def test_short_exit3_lowers_cover_stop_on_next_bar(replay):
+@pytest.mark.parametrize("entry_number", [1, 2])
+def test_short_exit3_lowers_cover_stop_on_next_bar(replay, entry_number):
     session, bars = tape({3: (101, 102, 100, 100.5), 4: (104, 105, 103, 104)})
     position = replay.OpenPosition(session.open_utc - 600, session.open_utc - 600, session.open_utc - 300,
                                    95, 110, 10, replay.Decimal(95), 95, 110,
-                                   replay.Decimal(95), replay.Decimal(95), direction="short")
+                                   replay.Decimal(95), replay.Decimal(95), entry_number=entry_number, direction="short")
     result = replay.replay_day(session, bars, [2] * len(bars), None, 100000,
                                replay.EntrySettings(), replay.AccountSettings(), "trailing_stop",
                                session_lower=None, prior_uppers=(99, 102), position=position,
@@ -124,6 +150,7 @@ def test_short_exit3_lowers_cover_stop_on_next_bar(replay):
     adjustment, = trade.stop_adjustments
     assert (adjustment.source, adjustment.new_stop, adjustment.effective_time) == (3, 103, bars[4].time)
     assert trade.stop_source == 3 and trade.exit_time == bars[4].time
+    assert trade.entry_number == entry_number
     assert trade.gap_slippage == 10
     assert "lowered stop" in next(event.detail for event in result.events if event.adjustment)
 
@@ -137,6 +164,21 @@ def test_short_stop_selection_preserves_ties(replay):
     ), events) == 4
     assert replay._apply_stop(position, 200, (replay.StopCandidate(3, 150, 105),), events) is None
     assert (position.active_stop, position.active_stop_source, len(events)) == (105, 4, 1)
+
+
+@pytest.mark.parametrize("source", [4, 5])
+def test_short_entry2_opening_daily_stop_covers(replay, source):
+    session, bars = tape({0: (106, 107, 104, 105)})
+    position = replay.OpenPosition(session.open_utc - 600, session.open_utc - 600, session.open_utc - 300,
+                                   95, 110, 10, replay.Decimal(95), 95, 110,
+                                   replay.Decimal(95), replay.Decimal(95), entry_number=2, direction="short")
+    result = replay.replay_day(
+        session, bars, [2] * len(bars), None, 100000, replay.EntrySettings(), replay.AccountSettings(), "trailing_stop",
+        session_lower=None, position=position, holding_day=2, direction="short",
+        opening_stop_candidates=(replay.StopCandidate(source, session.open_utc - 3600, 105),),
+    )
+    trade = result.trade
+    assert (trade.entry_number, trade.stop_source, trade.exit_time, trade.gap_slippage) == (2, source, session.open_utc, 10)
 
 
 @pytest.mark.parametrize("fill", [False, True])
