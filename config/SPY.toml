@@ -6,7 +6,7 @@ daily_cache = "../data/spy_daily.json"
 entry1_start_time = "09:30"
 entry1_end_time = "09:40"
 entry_atr_buffer = 0.3
-max_days_in_rid_range = 2
+max_days_in_rid_range = 24
 
 [entry2]
 enabled = true
@@ -21,7 +21,7 @@ enabled = true
 start_time = "14:30"
 ema_period = 20
 atr_sma_period = 60
-max_days_in_rid_range = 1
+max_days_in_rid_range = 24
 entry_atr_buffer = 0.25
 next_day_entry = false
 
@@ -39,7 +39,7 @@ enabled = true
 ema_period = 50
 entry_atr_buffer = 0.25
 stop_lookback_days = 2
-max_days_in_rid_range = 4
+max_days_in_rid_range = 24
 
 [account]
 starting_balance = 100000

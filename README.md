@@ -13,7 +13,32 @@ python -m venv .venv
 
 ## Run the replay
 
-The included SPY config uses the installed SPY caches. Toggle optional entries using `enabled` in their config sections. With no dates supplied, the replay uses the full published range. The chart and report work offline. Pass an unused `--output` path to keep a separate report. Omitting `--output` atomically replaces the default report for the selected dates and enabled entries, for example `output/SPY_5m_entry1_entry2_entry3_entry4_2020-01-02_2020-12-31.html`. [SPY config](config/SPY.toml)
+From the repository root, pass a ticker with published local data. With no
+ticker or `--config`, the runner uses [SPY.toml](config/SPY.toml). With no
+dates, it replays the full published range. The HTML report works offline;
+pass an unused `--output` path to keep a separate report. Omitting `--output`
+replaces the default report for the same ticker, dates, and enabled entries.
+
+```powershell
+.\.venv\Scripts\python.exe -m equity_backtest.backtest_5m QQQ
+.\.venv\Scripts\python.exe -m equity_backtest.backtest_5m QQQ --start 2020-01-01 --end 2020-12-31 --output output/QQQ_5m_2020.html
+```
+
+On first use, the runner chooses the published local bundle with the latest
+verified end date, then the earliest start date. Equal ranges are resolved
+alphabetically by bundle path. The runner prints the selected bundle and,
+after verifying the replay, saves its cache paths and settings in `config/<TICKER>.toml`.
+Later runs use that file. No data is downloaded.
+
+[common.toml](config/common.toml) is a template copied into each new ticker
+file. Changes to the template apply only to future files. Edit a ticker's TOML
+directly to change its settings. For example, in `config/QQQ.toml`, set
+`max_days_in_rid_range = 4` in the existing `[entry1]` table:
+
+```toml
+[entry1]
+max_days_in_rid_range = 4
+```
 
 The managed replay runs the enabled entries through one shared account. The Executive Performance Summary and terminal output show **Combined** and contributions from the entry numbers that actually filled: closed trades, realized P&L, win rate, profit factor, costs, and ambiguity counts. A filled position still open at cutoff appears with its open-position status and contributes no realized P&L until it closes. Pending unfilled orders do not add entry rows.
 
@@ -22,11 +47,15 @@ The report opens on **Combined**. The **Entry** dropdown lists the same filled e
 In **Combined**, the report counts and displays skip reasons for each entry, including when multiple entries skip in the same session.
 
 ```powershell
-.\.venv\Scripts\python.exe -m equity_backtest.backtest_5m --config config/SPY.toml
 .\.venv\Scripts\python.exe -m equity_backtest.backtest_5m --config config/SPY.toml --start 2020-01-01 --end 2020-12-31 --output output/SPY_5m_2020.html
 ```
 
-For another instrument, copy the SPY TOML to a new file next to it. Replace the four fields below with the ticker, its verified contract ID, and its two local cache paths. `123456` is an example placeholder. The CLI checks both input identities and verifies the intraday coverage before using the selected sessions. See the [local input contract](docs/five-minute-inputs.md).
+Use `--config` instead of a positional ticker to choose a specific cache pair
+or strategy. For a custom file, put the fields below above the strategy
+tables, using your verified contract ID and the paths relative to that file.
+`123456` is a placeholder. Copy the tables from `config/common.toml` if you
+want the same starting settings. See the
+[local input contract](docs/five-minute-inputs.md).
 
 ```toml
 ticker = "IWM"

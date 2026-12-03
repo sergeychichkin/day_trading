@@ -17,6 +17,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from .execution import WilderATR, commission
 from .market_time import NEW_YORK
@@ -32,6 +33,9 @@ from .snapshot import SQLITE_SIDECARS, read_snapshot
 from .history_5m import BAR_FIELDS, STEP, FiveMinuteBar, expected_times, normalize_bar, publication, sessions
 SPY_CONTRACT = 756733
 TICKER = re.compile(r"[A-Z0-9]+(?:[.-][A-Z0-9]+)*")
+INPUT_KEYS = {"ticker", "contract_id", "intraday_cache", "daily_cache"}
+SETTINGS_TABLES = {"entry1", "entry2", "entry3", "entry4", "entry5", "account", "exits",
+                   "exit3", "exit4", "exit5", "chart"}
 BAR_FINGERPRINT = struct.Struct("!q6d?")
 LEGACY_SPY_DAILY_SHA256 = "b955d740c3111250be921f84ecbffd72c37fe2fda8c8c255496a9a27918e9577"
 LEGACY_EXIT_LABELS = {"same_day_close": "Same-day close", "next_session_open": "Next-session open"}
@@ -243,16 +247,26 @@ def _contract_id(ticker, value):
 def load_settings(path: Path) -> BacktestSettings:
     with path.open("rb") as file:
         data = tomllib.load(file, parse_float=Decimal)
-    if set(data) - {"ticker", "contract_id", "intraday_cache", "daily_cache", "entry1", "account", "exits", "chart",
-                    "entry2", "entry3", "entry4", "entry5", "exit3", "exit4", "exit5"}:
-        raise ValueError("Five-minute settings contain an unknown top-level key.")
-    ticker = _ticker(data.get("ticker"))
-    contract_id = _contract_id(ticker, data.get("contract_id"))
+    return _parse_settings(data, path)
+
+
+def _cache_paths(data: dict, path: Path) -> tuple[Path, Path]:
     inputs = []
     for key in ("intraday_cache", "daily_cache"):
         if not isinstance(data.get(key), str) or not data[key].strip():
             raise ValueError(f"Set {key} to an input path.")
         inputs.append((path.parent / data[key]).resolve())
+    return inputs[0], inputs[1]
+
+
+def _parse_settings(data: dict, path: Path) -> BacktestSettings:
+    if "extends" in data:
+        raise ValueError(f"{path}: extends is no longer supported; put the settings directly in this TOML.")
+    if set(data) - INPUT_KEYS - SETTINGS_TABLES:
+        raise ValueError("Five-minute settings contain an unknown top-level key.")
+    ticker = _ticker(data.get("ticker"))
+    contract_id = _contract_id(ticker, data.get("contract_id"))
+    inputs = _cache_paths(data, path)
     values = _table(data, "entry1", [field.name for field in fields(EntrySettings)]
                     + ["stop_atr_buffer", "entry_order_valid_minutes"])
     if "stop_atr_buffer" in values:
@@ -677,6 +691,22 @@ def _position_mark(position, session, close):
     }
 
 
+def _published_inputs(db: sqlite3.Connection, ticker: str, contract_id: int) -> tuple[date, date, str]:
+    metadata = dict(db.execute("SELECT key,value FROM metadata"))
+    if metadata.get("contract") != str(contract_id):
+        raise ValueError(f"The {ticker} intraday cache does not identify contract {contract_id}.")
+    cache_ticker = metadata.get("ticker", "SPY" if ticker == "SPY" else None)
+    if cache_ticker != ticker:
+        raise ValueError(f"The intraday cache ticker {cache_ticker!r} does not match {ticker}.")
+    volume_unit = metadata.get("volume_unit")
+    if volume_unit not in {"shares", "lots"}:
+        raise ValueError(f"The {ticker} intraday cache must specify a volume unit of shares or lots.")
+    bounds = publication(db)
+    if bounds is None:
+        raise ValueError(f"No published uninterrupted {ticker} range to backtest.")
+    return date.fromisoformat(bounds[0]), date.fromisoformat(bounds[1]), volume_unit
+
+
 def run(settings: BacktestSettings, start: date | None = None, end: date | None = None) -> dict:
     ticker = _ticker(settings.ticker)
     contract_id = _contract_id(ticker, settings.contract_id)
@@ -721,19 +751,7 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
     tail_bars = None
     tail_error = None
     with read_snapshot(settings.intraday_cache) as db:
-        metadata = dict(db.execute("SELECT key,value FROM metadata"))
-        if metadata.get("contract") != str(contract_id):
-            raise ValueError(f"The {ticker} intraday cache does not identify contract {contract_id}.")
-        cache_ticker = metadata.get("ticker", "SPY" if ticker == "SPY" else None)
-        if cache_ticker != ticker:
-            raise ValueError(f"The intraday cache ticker {cache_ticker!r} does not match {ticker}.")
-        if metadata.get("volume_unit") not in {"shares", "lots"}:
-            raise ValueError(f"The {ticker} intraday cache must specify a volume unit of shares or lots.")
-        bounds = publication(db)
-        if bounds is None:
-            raise ValueError(f"No published uninterrupted {ticker} range to backtest.")
-        published_start, published_end = bounds
-        first, last = map(date.fromisoformat, (published_start, published_end))
+        first, last, volume_unit = _published_inputs(db, ticker, contract_id)
         start, end = start or first, end or last
         if not first <= start <= end <= last:
             raise ValueError(f"Select a replay range within published {ticker} coverage {first} through {last}.")
@@ -1021,11 +1039,11 @@ def run(settings: BacktestSettings, start: date | None = None, end: date | None 
         "daily_chart": daily_chart,
         "fingerprints": {"intraday_sha256": digest.hexdigest(), "daily_sha256": daily_digest},
         "coverage": {"start": signal_days[0].date.isoformat(), "end": signal_days[-1].date.isoformat(),
-                     "cache_start": published_start, "cache_end": published_end, "signal_sessions": len(signal_days),
+                     "cache_start": first.isoformat(), "cache_end": last.isoformat(), "signal_sessions": len(signal_days),
                      "signal_bars": signal_bars, "warmup_bars": warmup_bars,
                      "retained_inputs": retained_inputs, "exit_only_bars": exit_only_bars,
                      "fingerprinted_bars": fingerprinted_bars,
-                     "next_open_tail": tail.date.isoformat() if tail else None, "volume_unit": metadata["volume_unit"],
+                     "next_open_tail": tail.date.isoformat() if tail else None, "volume_unit": volume_unit,
                      **({"next_open_tail_unavailable": tail_error} if tail_error else {})},
     }
 
@@ -1089,22 +1107,116 @@ def _combined_summary_line(label, stats):
     )
 
 
+def _published_bundle(ticker: str, data_root: Path) -> tuple[int, Path, Path]:
+    candidates = []
+    rejected = []
+    for family in ("etf_history", "stock_history"):
+        for path in (data_root / family).glob(f"*/replay/{ticker}/config.toml"):
+            try:
+                with path.open("rb") as file:
+                    source = tomllib.load(file)
+                if source.get("ticker") != ticker:
+                    raise ValueError(f"The publication config does not identify {ticker}.")
+                contract_id = _contract_id(ticker, source.get("contract_id"))
+                intraday, daily = _cache_paths(source, path)
+                with read_snapshot(intraday) as db:
+                    first, last, _ = _published_inputs(db, ticker, contract_id)
+                if not sessions(first, first) or not sessions(last, last):
+                    raise ValueError(f"Published {ticker} endpoints must both be NYSE trading sessions.")
+                daily_rows, _, _ = _daily_snapshot(daily, ticker)
+                if not any(first.isoformat() <= day <= last.isoformat() for day in daily_rows):
+                    raise ValueError(f"The {ticker} daily snapshot has no bars in the published range.")
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                rejected.append(f"{path}: {exc}")
+                continue
+            rank = (-last.toordinal(), first, path.as_posix())
+            candidates.append((rank, (contract_id, intraday, daily)))
+    for rank, bundle in sorted(candidates):
+        contract_id, intraday, _ = bundle
+        try:
+            with read_snapshot(intraday) as db:
+                first, last, _ = _published_inputs(db, ticker, contract_id)
+                if (-last.toordinal(), first) != rank[:2]:
+                    raise ValueError("Published bounds changed during discovery; retry when the cache is stable.")
+                for session in sessions(first, last):
+                    _verified_bars(db, session, ticker)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            rejected.append(f"{intraday}: {exc}")
+        else:
+            return bundle
+    details = "\n" + "\n".join(sorted(rejected)) if rejected else ""
+    raise ValueError(f"No compatible published local data for {ticker}. "
+                     f"Searched ETF and stock replay bundles under {data_root}.{details}")
+
+
+def _new_ticker_config(ticker: str, config_path: Path, bundle: tuple[int, Path, Path]) -> str:
+    template_path = config_path.with_name("common.toml")
+    template = template_path.read_text(encoding="utf-8")
+    try:
+        common = tomllib.loads(template, parse_float=Decimal)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"{template_path}: {exc}") from exc
+    if set(common) - SETTINGS_TABLES or any(not isinstance(table, dict) for table in common.values()):
+        raise ValueError(f"{template_path} may contain only strategy, exit, account and chart settings tables.")
+
+    contract_id, intraday, daily = bundle
+    lines = [f'ticker = "{ticker}"', f"contract_id = {contract_id}"]
+    for key, cache in (("intraday_cache", intraday), ("daily_cache", daily)):
+        try:
+            name = Path(os.path.relpath(cache, config_path.parent)).as_posix()
+        except ValueError:  # Windows paths on separate drives cannot be made relative.
+            name = cache.as_posix()
+        lines.append(f"{key} = {json.dumps(name, ensure_ascii=False)}")
+    return "\n".join(lines) + "\n\n" + template
+
+
+def _save_new_ticker_config(path: Path, text: str) -> None:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        temporary = Path(file.name)
+        try:
+            file.write(text)
+            file.close()
+            os.link(temporary, path)  # Publish the complete file without replacing a concurrent writer's config.
+        except FileExistsError as exc:
+            raise ValueError(f"{path} was created by another run; rerun to use it.") from exc
+        finally:
+            file.close()
+            temporary.unlink(missing_ok=True)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("config/SPY.toml"))
+    parser.add_argument("ticker", nargs="?", help="Ticker with published local data (default: SPY).")
+    parser.add_argument("--config", type=Path, help="Use an explicit settings TOML instead of a ticker.")
     parser.add_argument("--start", type=date.fromisoformat)
     parser.add_argument("--end", type=date.fromisoformat)
     parser.add_argument("--output", type=Path,
                         help="Write to an unused HTML path. Omit to replace the default report.")
     args = parser.parse_args(argv)
+    if args.ticker is not None and args.config is not None:
+        parser.error("a positional ticker cannot be used with --config")
     try:
         from .report_5m import write_report
 
-        settings = load_settings(args.config)
-        path = output_path(args.output, settings, config_path=args.config) if args.output is not None else None
+        ticker = _ticker(args.ticker.upper()) if args.ticker is not None else None
+        config_path = args.config or Path("config") / f"{ticker or 'SPY'}.toml"
+        new_config = None
+        if ticker is not None and not (config_path.exists() or config_path.is_symlink()):
+            bundle = _published_bundle(ticker, Path("data").resolve())
+            new_config = _new_ticker_config(ticker, config_path, bundle)
+            settings = _parse_settings(tomllib.loads(new_config, parse_float=Decimal), config_path)
+            print(f"{ticker} local bundle: {bundle[1].parent}", file=sys.stderr)
+        else:
+            settings = load_settings(config_path)
+        if ticker is not None and settings.ticker != ticker:
+            raise ValueError(f"{config_path} identifies {settings.ticker}, not the requested ticker {ticker}.")
+        path = output_path(args.output, settings, config_path=config_path) if args.output is not None else None
         data = run(settings, args.start, args.end)
         if path is None:
-            path = output_path(None, settings, data["coverage"], config_path=args.config)
+            path = output_path(None, settings, data["coverage"], config_path=config_path)
+        if new_config is not None:
+            _save_new_ticker_config(config_path, new_config)
+            print(f"Saved ticker settings: {config_path}", file=sys.stderr)
         write_report(path, data, replace_existing=args.output is None)
     except (ValueError, OSError, sqlite3.Error) as exc:
         print(f"Five-minute backtest: {exc}", file=sys.stderr)

@@ -2,6 +2,25 @@
 
 The replay uses one US-listed stock or ETF and the NYSE regular-session calendar. Prepare both local files before running it. Use the same uppercase ticker, including share-class punctuation, in the config and both inputs. The config paths are relative to the TOML file.
 
+## Select local data by ticker
+
+Run `python -m equity_backtest.backtest_5m QQQ` from the repository root.
+The runner uses an existing `config/QQQ.toml` if present. Otherwise, it
+looks for matching `replay/QQQ/config.toml` files in the published runs
+under `data/etf_history/` and `data/stock_history/`. It checks the paired
+cache identities and publication metadata, then checks the complete
+advertised range of each candidate in order: latest verified end date,
+earliest verified start date, then alphabetical bundle path. It skips
+incomplete bundles.
+
+After verifying the replay, it saves the chosen identity and cache paths
+with a copy of the strategy, account, and chart tables from
+`config/common.toml`. Each ticker TOML is self-contained. Edit it directly
+to change that ticker's settings. Changes to the template affect only
+newly generated files. To use a different bundle, pass an explicit
+`--config path/to/config.toml` or edit the generated ticker file. All runs
+use the checks below, and the runner does not download missing data.
+
 ## Intraday SQLite
 
 Use the five-minute schema defined in [history_5m.py](../equity_backtest/history_5m.py), with SQLite application ID `0x5350354D`. Each database identifies a single instrument in `metadata`.

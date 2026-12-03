@@ -367,6 +367,174 @@ def test_rejects_mismatched_cache_identity(runner, replay_files, ticker, contrac
         runner.run(runner.load_settings(config))
 
 
+def test_load_settings_rejects_extends(runner, replay_files):
+    _, _, child = replay_files
+    child.with_name("common.toml").write_text("[entry1]\nentry_atr_buffer=0.3\n", encoding="utf-8")
+    child.write_text('extends="common.toml"\n' + child.read_text(), encoding="utf-8")
+    with pytest.raises(ValueError, match="extends"):
+        runner.load_settings(child)
+
+
+@pytest.fixture
+def local_replay_bundle(replay_files, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    store, daily, _ = replay_files
+
+    def publish(name, first="2025-11-25", last="2025-12-01", *, ticker="QQQ", daily_ticker="QQQ",
+                family="etf_history"):
+        folder = tmp_path / "data" / family / name / "replay" / "QQQ"
+        folder.mkdir(parents=True)
+        with store._connection() as source, closing(sqlite3.connect(folder / "intraday.sqlite3")) as target:
+            source.backup(target)
+            with target:
+                target.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
+                    ("ticker", ticker), ("contract", "320227571"), ("verified_contiguous_end", last),
+                ))
+                target.execute("DELETE FROM metadata WHERE key='verified_contiguous_start'")
+                if first is not None:
+                    target.execute("INSERT INTO metadata VALUES ('verified_contiguous_start', ?)", (first,))
+        if daily_ticker is not None:
+            (folder / "daily.json").write_text(
+                json.dumps({**json.loads(daily.read_bytes()), "ticker": daily_ticker}), encoding="utf-8")
+        (folder / "config.toml").write_text(
+            'ticker="QQQ"\ncontract_id=320227571\nintraday_cache="intraday.sqlite3"\ndaily_cache="daily.json"\n',
+            encoding="utf-8",
+        )
+        return folder
+
+    return publish
+
+
+def test_published_bundle_ranking(runner, local_replay_bundle, tmp_path):
+    local_replay_bundle("0_earlier_end", first="2025-11-24", last="2025-11-28")
+    local_replay_bundle("0_shorter", first="2025-11-26")
+    local_replay_bundle("z_equal")
+    chosen = local_replay_bundle("a_equal")
+    local_replay_bundle("0_missing_daily", daily_ticker=None)
+    local_replay_bundle("0_wrong_intraday", ticker="SPY")
+    local_replay_bundle("0_wrong_daily", daily_ticker="SPY")
+    local_replay_bundle("0_unpublished", first=None)
+    assert runner._published_bundle("QQQ", tmp_path / "data") == (
+        320227571, chosen / "intraday.sqlite3", chosen / "daily.json",
+    )
+
+
+@pytest.mark.parametrize("problem", ["incomplete", "malformed"])
+def test_published_bundle_skips_invalid_higher_ranked_history(runner, local_replay_bundle, tmp_path, problem):
+    import sqlite3
+    from contextlib import closing
+
+    valid = local_replay_bundle("valid", last="2025-11-28")
+    invalid = local_replay_bundle(problem)
+    with closing(sqlite3.connect(invalid / "intraday.sqlite3")) as db, db:
+        if problem == "incomplete":
+            db.execute("DELETE FROM bars WHERE date = '2025-12-01'")
+        else:
+            db.execute("UPDATE metadata SET value=? WHERE key='verified_contiguous_start'", (b"2025-11-25",))
+    assert runner._published_bundle("QQQ", tmp_path / "data")[1] == valid / "intraday.sqlite3"
+
+
+def test_ticker_run_generates_and_reuses_config(runner, local_replay_bundle, tmp_path, monkeypatch, capsys):
+    selected = local_replay_bundle("stock_bundle", last="2025-11-28", family="stock_history")
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "config" / "QQQ.toml"
+    config.parent.mkdir()
+    template = config.with_name("common.toml")
+    template.write_text("[entry1]\nentry_atr_buffer=0.3\nmax_days_in_rid_range=2\n", encoding="utf-8")
+    assert runner.main(["qqq", "--output", "initial.html"]) == 0
+    first_run = capsys.readouterr()
+    assert str(selected) in first_run.err
+    assert (tmp_path / "initial.html").exists()
+    settings = runner.load_settings(config)
+    assert (settings.ticker, settings.contract_id, settings.entry.entry_atr_buffer) == ("QQQ", 320227571, 0.3)
+    assert (settings.intraday_cache, settings.daily_cache) == (
+        selected / "intraday.sqlite3", selected / "daily.json",
+    )
+    generated = config.read_text(encoding="utf-8")
+    assert "extends" not in generated
+    assert "[entry1]\nentry_atr_buffer=0.3\nmax_days_in_rid_range=2" in generated
+    edited = generated.replace("entry_atr_buffer=0.3", "entry_atr_buffer=0.45")
+    config.write_text(edited, encoding="utf-8")
+    template.write_text("[entry1]\nentry_atr_buffer=0.8\nmax_days_in_rid_range=6\n", encoding="utf-8")
+    local_replay_bundle("newer")
+    assert runner.main(["QQQ", "--output", "another.html"]) == 0
+    assert (tmp_path / "another.html").exists()
+    template.unlink()
+    assert runner.main(["QQQ", "--output", "without-template.html"]) == 0
+    assert (tmp_path / "without-template.html").exists()
+    assert config.read_text(encoding="utf-8") == edited
+    settings = runner.load_settings(config)
+    assert settings.intraday_cache == selected / "intraday.sqlite3"
+    assert (settings.entry.entry_atr_buffer, settings.entry.max_days_in_rid_range) == (0.45, 2)
+
+
+def test_ticker_run_does_not_pin_incomplete_history(runner, local_replay_bundle, tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    bundle = local_replay_bundle("incomplete")
+    with closing(sqlite3.connect(bundle / "intraday.sqlite3")) as db, db:
+        db.execute("DELETE FROM bars WHERE date = '2025-12-01'")
+    monkeypatch.chdir(tmp_path)
+    common = tmp_path / "config" / "common.toml"
+    common.parent.mkdir()
+    common.write_text("", encoding="utf-8")
+    assert runner.main(["QQQ", "--end", "2025-11-26", "--output", "incomplete.html"]) == 1
+    assert not common.with_name("QQQ.toml").exists()
+    assert not (tmp_path / "incomplete.html").exists()
+
+
+def test_ticker_config_publication_preserves_existing_file(runner, tmp_path):
+    config = tmp_path / "QQQ.toml"
+    config.write_text('ticker="QQQ"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="rerun"):
+        runner._save_new_ticker_config(config, 'ticker="IWM"\n')
+    assert config.read_text(encoding="utf-8") == 'ticker="QQQ"\n'
+    assert list(tmp_path.iterdir()) == [config]
+
+
+@pytest.mark.parametrize(("contents", "message"), [
+    (None, "common.toml"),
+    ("[entry1", "common.toml"),
+    ('ticker="SPY"\n', "common.toml"),
+    ('extends="other.toml"\n', "common.toml"),
+    ("[entry1]\nmax_days_in_rid_range=-1\n", r"entry1\.max_days_in_rid_range"),
+])
+def test_new_ticker_rejects_invalid_template(runner, local_replay_bundle, tmp_path, monkeypatch, capsys,
+                                             contents, message):
+    import re
+
+    local_replay_bundle("verified")
+    monkeypatch.chdir(tmp_path)
+    common = tmp_path / "config" / "common.toml"
+    common.parent.mkdir()
+    if contents is not None:
+        common.write_text(contents, encoding="utf-8")
+    assert runner.main(["QQQ", "--output", "failed.html"]) == 1
+    assert re.search(message, capsys.readouterr().err)
+    assert not common.with_name("QQQ.toml").exists()
+    assert not (tmp_path / "failed.html").exists()
+
+
+@pytest.mark.parametrize(("arguments", "message"), [
+    (["QQQ"], "No compatible published local data for QQQ"),
+    (["../QQQ"], "ticker must be"),
+    (["QQQ", "--config", "config/SPY.toml"], "cannot be used with --config"),
+])
+def test_ticker_run_rejects_invalid_requests(runner, tmp_path, monkeypatch, capsys, arguments, message):
+    monkeypatch.chdir(tmp_path)
+    if "--config" in arguments:
+        with pytest.raises(SystemExit) as exc:
+            runner.main(arguments)
+        assert exc.value.code == 2
+    else:
+        assert runner.main(arguments) == 1
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "config").exists()
+
+
 def test_config_defaults_and_validation(runner, tmp_path):
     cfg = runner.load_settings(Path("config/SPY.toml"))
     assert (runner.Entry2Settings().enabled, runner.Entry2Settings().entry_atr_buffer) == (False, 0.25)

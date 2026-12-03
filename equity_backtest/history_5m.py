@@ -103,7 +103,7 @@ def publication(db) -> tuple[str, str] | None:
     if start is None:
         return None
     end = _metadata(db, "verified_contiguous_end") or _metadata(db, "target")
-    if not end or end < start:
+    if not isinstance(start, str) or not isinstance(end, str) or not end or end < start:
         raise ValueError("Invalid published five-minute coverage bounds.")
     return start, end
 
