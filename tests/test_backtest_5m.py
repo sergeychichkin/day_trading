@@ -366,6 +366,35 @@ def test_rejects_mismatched_cache_identity(runner, replay_files, ticker, contrac
         runner.run(runner.load_settings(config))
 
 
+def test_report_uses_local_stock_earnings_dates(runner, replay_files, tmp_path):
+    from shutil import copyfile
+
+    store, daily, config = replay_files
+    with store._connection(write=True) as db:
+        db.executemany("INSERT OR REPLACE INTO metadata VALUES (?,?)", (
+            ("ticker", "AAPL"), ("contract", "101001"),
+        ))
+    daily.write_text(json.dumps({**json.loads(daily.read_bytes()), "ticker": "AAPL"}), encoding="utf-8")
+    settings = replace(runner.load_settings(config), ticker="AAPL", contract_id=101001)
+    root = tmp_path / "data"
+    stock_cache = root / "stock_history/recovery/slots/replay/AAPL/intraday.sqlite3"
+    etf_cache = root / "etf_history/acquisition/replay/AAPL/intraday.sqlite3"
+    for path in (stock_cache, etf_cache):
+        path.parent.mkdir(parents=True)
+        copyfile(store.path, path)
+    earnings = root / "stock_history/acquisition/earnings/AAPL.csv"
+    earnings.parent.mkdir(parents=True)
+    earnings.write_text(
+        "earnings_date\n2025-11-29\n2025-11-26\n2025-11-26\n2025-11-31\nnot-a-date\n",
+        encoding="utf-8",
+    )
+    stock = replace(settings, intraday_cache=stock_cache)
+    assert runner.run(stock)["earnings_dates"] == ["2025-11-26", "2025-11-29"]
+    assert runner.run(replace(settings, intraday_cache=etf_cache))["earnings_dates"] == []
+    earnings.unlink()
+    assert runner.run(stock)["earnings_dates"] == []
+
+
 def test_load_settings_rejects_extends(runner, replay_files):
     _, _, child = replay_files
     child.with_name("common.toml").write_text("[entry1]\nentry_atr_buffer=0.3\n", encoding="utf-8")
@@ -469,6 +498,38 @@ def test_ticker_run_generates_and_reuses_config(runner, local_replay_bundle, tmp
     assert (settings.entry.entry_atr_buffer, settings.entry.max_days_in_rid_range) == (0.45, 2)
 
 
+def test_short_cli_has_independent_settings_and_paths(runner, replay_files, tmp_path, monkeypatch, capsys):
+    _, _, source = replay_files
+    config = tmp_path / "config"
+    short_dir = config / "short"
+    short_dir.mkdir(parents=True)
+    long_path = config / "SPY.toml"
+    base = source.read_text(encoding="utf-8")
+    text = base.replace('"spy.db"', '"../spy.db"').replace('"daily.json"', '"../daily.json"')
+    long_path.write_text(text, encoding="utf-8")
+    template = short_dir / "common.toml"
+    short_path = short_dir / "SPY.toml"
+    monkeypatch.chdir(tmp_path)
+    assert runner.main(["--short", "--output", "missing.html"]) == 1
+    assert "common.toml" in capsys.readouterr().err
+    assert not short_path.exists() and not Path("missing.html").exists()
+    template.write_text("[entry2]\nenabled=true\n", encoding="utf-8")
+    assert runner.main(["SPY", "--short", "--output", "invalid.html"]) == 1
+    assert "only Entry 1" in capsys.readouterr().err
+    assert not short_path.exists() and not Path("invalid.html").exists()
+    template.write_text("[entry1]\nentry_atr_buffer=0.65\n", encoding="utf-8")
+    assert runner.main(["--short", "--config", str(long_path)]) == 1
+    assert "direction" in capsys.readouterr().err
+    assert runner.main(["--short"]) == 0
+    assert "Short" in capsys.readouterr().out
+    assert long_path.read_text(encoding="utf-8") == text
+    long, short = map(runner.load_settings, (long_path, short_path))
+    assert (long.direction, short.direction, short.entry.entry_atr_buffer) == ("long", "short", 0.65)
+    assert (short.intraday_cache, short.daily_cache) == (long.intraday_cache, long.daily_cache)
+    assert len(list(Path("output").glob("SPY_5m_short_entry1_*.html"))) == 1
+    assert runner.main(["--short", "--config", str(short_path), "--output", "explicit.html"]) == 0
+
+
 def test_ticker_run_does_not_pin_incomplete_history(runner, local_replay_bundle, tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing
@@ -543,6 +604,7 @@ def test_config_defaults_and_validation(runner, tmp_path):
     assert (runner.Entry2Settings().enabled, runner.Entry2Settings().entry_atr_buffer) == (False, 0.25)
     assert (cfg.entry.entry1_start_time, cfg.entry.entry1_end_time) == (time(9, 30), time(9, 40))
     assert runner.EntrySettings().entry_atr_buffer == 0.25
+    assert cfg.entry.enabled
     assert (cfg.account.starting_balance, cfg.account.risk_pct, cfg.account.cash_cap) == (100000, 1, 1)
     assert cfg.same_day_close and not (cfg.next_session_open or cfg.trailing_stop or cfg.exit4 or cfg.exit5)
     assert (cfg.chart.high_atr_multiplier, cfg.chart.low_atr_multiplier) == (0.25, 0.5)
@@ -550,6 +612,7 @@ def test_config_defaults_and_validation(runner, tmp_path):
     for custom, match in [
         ('[entry1]\nentry1_start_time="09:32"', "five-minute"),
         ('[entry1]\nentry1_end_time="09:25"', "window"),
+        ('[entry1]\nenabled=1', r"entry1\.enabled"),
         ('[account]\nstarting_balance=nan', "finite"),
         ('[account]\ncash_cap=2', "cash_cap"),
         ('[exits]\nsame_day_close=false', "exit"),
@@ -567,6 +630,37 @@ def test_config_defaults_and_validation(runner, tmp_path):
         runner.load_settings(path)
     path.write_text(base + 'ticker="BRK.B"\ncontract_id=123', encoding="utf-8")
     assert runner.load_settings(path).ticker == "BRK.B"
+
+
+def test_entry1_can_be_disabled_in_managed_and_legacy_replays(runner, replay_files):
+    from equity_backtest.report_5m import write_report
+
+    _, _, config = replay_files
+    day = date(2025, 11, 26)
+    config.write_text(config.read_text(encoding="utf-8") + "trailing_stop=true\n", encoding="utf-8")
+    baseline = runner.run(runner.load_settings(config), day, day)
+    assert all(any(event["action"] == "submitted" for event in scenario["events"]) for scenario in baseline["scenarios"])
+    config.write_text(config.read_text(encoding="utf-8") + "[entry1]\nenabled=false\n", encoding="utf-8")
+    settings = runner.load_settings(config)
+    assert settings.managed_entries == []
+    data = runner.run(settings, day, day)
+    for scenario in data["scenarios"]:
+        assert scenario["entry_numbers"] == []
+        assert scenario["events"] == scenario["trades"] == []
+        assert scenario["pending_entry"] is None and scenario["open_position"] is None
+    assert runner.output_path(None, settings, data["coverage"]).name.startswith("SPY_5m_no_entries_")
+    output = config.with_suffix(".html")
+    write_report(output, data)
+    assert "<title>SPY Five-Minute Backtest</title>" in output.read_text(encoding="utf-8")
+
+
+def test_entry1_switch_leaves_other_entries_enabled(runner, entry5_replay_files):
+    _, _, config = entry5_replay_files
+    config.write_text(config.read_text(encoding="utf-8") + "[entry1]\nenabled=false\n", encoding="utf-8")
+    day = date(2025, 11, 24)
+    case = combined_case(runner.run(runner.load_settings(config), day, day))
+    assert case["entry_numbers"] == [5]
+    assert case["pending_entry"]["entry_number"] == 5
 
 
 @pytest.mark.parametrize(("table", "enabled", "start"), [
@@ -1444,6 +1538,71 @@ def test_daily_stop_candidates_use_completed_trigger_day_and_do_not_repeat(runne
         assert runner._daily_context(daily, end, rules, 0.01)[1]["2025-12-01"] == (fourth,)
     del daily["2025-11-26"]
     assert runner._daily_context(daily, end, rules, 0.01)[1]["2025-12-01"] == ()
+
+
+def test_short_runner_mirrors_daily_exit_proposals(runner):
+    daily = shared_stop_daily_rows()
+    for row in daily.values():
+        row["open"], row["close"], row["high"], row["low"] = (
+            208 - row["open"], 208 - row["close"], 208 - row["low"], 208 - row["high"],
+        )
+        row["ema_direction"] = {"up": "down", "down": "up"}[row["ema_direction"]]
+    end = date(2025, 12, 3)
+    rules = ((4, runner.DailyStopSettings()), (5, runner.DailyStopSettings(2, 0)))
+    _, opening, _ = runner._daily_context(daily, end, rules, 0.01, direction="short")
+    friday, = sessions(date(2025, 11, 28), date(2025, 11, 28))
+    fourth, fifth = opening["2025-12-01"]
+    assert (fourth.source, fourth.price, fourth.trigger_time) == (4, 107.77, friday.close_utc)
+    assert (fifth.source, fifth.price, fifth.trigger_time) == (5, 107, friday.close_utc)
+    assert opening["2025-11-28"] == opening["2025-12-02"] == ()
+    only_exit5 = runner._daily_context(daily, end, rules[1:], 0.01, direction="short")[1]
+    assert only_exit5["2025-12-01"] == (fifth,)
+    extreme = ((4, runner.DailyStopSettings(4, 1e308)),)
+    daily["2025-11-28"]["high"] = 1000
+    assert runner._daily_context(daily, end, extreme, 0.01, direction="short")[1]["2025-12-01"] == ()
+    del daily["2025-11-26"]
+    assert runner._daily_context(daily, end, rules, 0.01, direction="short")[1]["2025-12-01"] == ()
+
+
+def test_short_open_position_mark_has_directional_pnl(runner):
+    from decimal import Decimal
+    from equity_backtest.replay_5m import OpenPosition
+
+    session, = sessions(date(2025, 11, 26), date(2025, 11, 26))
+    opened = session.open_utc
+    position = OpenPosition(opened, opened, opened, 100, 105, 200, Decimal(100), 100, 105,
+                            Decimal(100), Decimal(100), direction="short")
+    assert runner._position_mark(position, session, 98)["unrealized_pnl"] == 399
+    assert runner._position_mark(position, session, 103)["unrealized_pnl"] == -601
+
+
+def test_short_rid_filter_uses_previous_session(runner, replay_files):
+    store, daily, config = replay_files
+    day = date(2025, 11, 26)
+    with store._connection(write=True) as db:
+        db.execute("UPDATE bars SET open=200-open, high=200-low, low=200-high, close=200-close, wap=200-wap")
+    snapshot = json.loads(daily.read_bytes())
+    snapshot["bars"].insert(0, {**snapshot["bars"][0], "time": "2025-11-24"})
+    for row in snapshot["bars"]:
+        row.update(high=200-row["low"], low=200-row["high"], close=200-row["close"],
+                   upper=200-row["lower"], lower=200-row["upper"], volume=100)
+    snapshot["bars"][2]["close"] = 90  # Reset on the replay date, after the prior day extended the range.
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    path = config.read_text(encoding="utf-8")
+    config.write_text('direction="short"\n' + path + "trailing_stop=true\n", encoding="utf-8")
+    settings = runner.load_settings(config)
+    data = runner.run(replace(settings, entry=replace(settings.entry, max_days_in_rid_range=1)), day, day)
+    readings = {bar["time"]: bar["rid_days"] for bar in data["daily_chart"]["bars"]}
+    assert (readings["2025-11-25"], readings[str(day)]) == (1, 0)
+    assert any(event["action"] == "submitted" for event in combined_case(data)["events"])
+    blocked = runner.run(replace(settings, entry=replace(settings.entry, max_days_in_rid_range=0)), day, day)
+    assert not combined_case(blocked)["events"]
+    del snapshot["bars"][2]["upper"]
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    assert combined_case(runner.run(settings, day, day))["skips"] == {"daily_upper_unavailable": 1}
+    snapshot["bars"][2]["open"] = 110
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    assert combined_case(runner.run(settings, day, day))["skips"] == {"opening_price_mismatch": 1}
 
 
 @pytest.mark.parametrize("enabled_exit", ["trailing_stop", "exit4", "exit5"])

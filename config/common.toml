@@ -1,4 +1,5 @@
 [entry1]
+enabled = true
 entry1_start_time = "09:30"
 entry1_end_time = "09:40"
 entry_atr_buffer = 0.3

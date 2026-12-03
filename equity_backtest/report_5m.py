@@ -31,11 +31,15 @@ def write_report(path: Path, data: dict, *, replace_existing: bool = False) -> N
     if os.name == "nt":
         _validate_windows_output_name(path)
     entries = sorted({str(number) for case in data["scenarios"] for number in case.get("entry_numbers", [1])})
-    if len(entries) < 2:
-        heading = f"Five-Minute Entry {entries[0] if entries else '1'} Backtest"
+    if not entries:
+        heading = "Five-Minute Backtest"
+    elif len(entries) == 1:
+        heading = f"Five-Minute Entry {entries[0]} Backtest"
     else:
         names = ", ".join(entries[:-1]) + (", and " if len(entries) > 2 else " and ") + entries[-1]
         heading = f"Five-Minute Entries {names} Backtest"
+    if data.get("direction") == "short":
+        heading = heading.replace("Five-Minute", "Five-Minute Short", 1)
     scenarios = [
         {**case, "label": "Combined", "entry_breakdown": entry_breakdown(case)}
         if case["id"] == "trailing_stop" else case

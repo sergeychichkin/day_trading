@@ -2,6 +2,9 @@
 
 const get = id => document.getElementById(id);
 const data = JSON.parse(get("report-data").textContent);
+const shortReplay = data.direction === "short";
+const entryOrderName = shortReplay ? "Sell stop" : "Buy stop";
+const openPositionName = shortReplay ? "Open short position" : "Open position";
 const ny = {timeZone: "America/New_York"};
 const stamp = new Intl.DateTimeFormat("en-US", {
     ...ny, year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
@@ -54,6 +57,10 @@ const benchmark = equity.addLineSeries({...quiet, color: colors.lower});
 const drawdownLine = drawdown.addLineSeries({...quiet, color: "#ff8a8a", priceFormat: {
     type: "custom", formatter: pct, minMove: 0.01,
 }});
+const earningsDates = new Set(data.earnings_dates ?? []);
+const earningsToggle = get("show-earnings");
+const earningsDividers = earningsDates.size ? addEarningsDividers(intraday) : null;
+const earningsSession = session => session.bars.length > 0 && earningsDates.has(session.date);
 const candles = intraday.addCandlestickSeries({
     ...quiet, upColor: colors.up, downColor: colors.down, wickUpColor: colors.up, wickDownColor: colors.down,
     borderVisible: false,
@@ -110,9 +117,26 @@ let active = summaryRows[0];
 let plottedAccount;
 let dailyMode = false;
 let dailySnapshot;
+let dailyChartInitialized = false;
 let dailyChart;
 let dailyBarDates;
 let selectedTrade = null;
+
+get("earnings-control").hidden = !hasPlottableEarnings();
+earningsToggle.addEventListener("change", () => {
+    earningsDividers?.applyOptions({visible: earningsToggle.checked});
+    dailyChart?.setEarningsVisible(earningsToggle.checked);
+});
+
+function hasPlottableEarnings() {
+    if (!earningsDates.size) return false;
+    if (Object.values(data.months).some(sessions => sessions.some(earningsSession))) return true;
+    if (readDailySnapshot()?.bars?.some(bar => earningsDates.has(bar.time))) return true;
+    if (!(data.chart_context ?? []).some(earningsSession)) return false;
+    return data.scenarios.some(scenario => scenario.trades.some(trade =>
+        trade.exit_time != null && [trade.date ?? trade.entry_date, trade.exit_date]
+            .some(day => tradeWindowForDay(day).window?.some(earningsSession))));
+}
 
 intraday.subscribeClick(({hoveredObjectId}) => {
     const marker = tradeMarkers.get(hoveredObjectId);
@@ -199,11 +223,12 @@ function drawEvents(month, lastMonth) {
             if (adjustment) {
                 const triggerLabel = intradayAdjustment ? "Triggering candle" : "Triggering daily close";
                 detail += ` · ${triggerLabel} ${timestamp(adjustment.candle_time)} · Effective ${timestamp(adjustment.effective_time)}`;
-                const lookups = trigger?.session.prior_lowers ?? [];
-                const levels = lookups.slice(0, adjustment.prior_session_count);
-                if (levels.length) {
-                    detail += " · Prior daily lowers " + levels.map(level =>
-                        `${level.date} ${level.lower ?? "—"} (${level.status.replaceAll("_", " ")})`).join(" / ");
+                const levelKind = shortReplay ? "upper" : "lower";
+                const lookups = trigger?.session[`prior_${levelKind}s`] ?? [];
+                 const levels = lookups.slice(0, adjustment.prior_session_count);
+                 if (levels.length) {
+                     detail += ` · Prior daily ${levelKind}s ` + levels.map(level =>
+                         `${level.date} ${level[levelKind] ?? "—"} (${level.status.replaceAll("_", " ")})`).join(" / ");
                 }
             }
             const row = addRow(body, [
@@ -314,7 +339,7 @@ function drawEntryOrders(sessions, prices) {
             points.push({time: end, value});
             expirySession.hasClosingOrder = true;
         }
-        line(points, colors.order, LightweightCharts.LineStyle.Solid, true, "Buy stop");
+        line(points, colors.order, LightweightCharts.LineStyle.Solid, true, entryOrderName);
     }
 }
 
@@ -337,6 +362,8 @@ function drawMonth(month, focusDay, focusTime, tradeWindow) {
         starts.set(session.date, {session, hasClosingOrder: false});
     }
     candles.setData(prices);
+    earningsDividers?.setData(sessions.filter(earningsSession)
+        .map(session => ({time: session.bars[0].time, value: 1})));
     drawVolumeAndATR(prices);
     drawEntryOrders(sessions, prices);
     let chartPoints = 0;
@@ -352,14 +379,17 @@ function drawMonth(month, focusDay, focusTime, tradeWindow) {
         line(session.bars.filter(bar => bar.vwap != null).map(bar => ({time: bar.time, value: bar.vwap})), colors.vwap);
     }
     const markers = active.events.filter(event => event.action === "signal" && scopedBars.has(event.time - STEP))
-        .map(event => ({time: event.time - STEP, position: "aboveBar", shape: "circle", color: colors.upper,
+        .map(event => ({time: event.time - STEP, position: shortReplay ? "belowBar" : "aboveBar",
+            shape: "circle", color: shortReplay ? colors.lower : colors.upper,
             text: entryNumber(event) === 1 ? "Signal" : `${entryLabel(event)} signal`}));
     const position = active.open_position;
     const charts = position ? [...active.trades, {...position, date: position.entry_date}] : active.trades;
     for (const trade of charts) {
         if (scopedBars.has(trade.entry_time)) {
             const id = `entry-${trade.entry_time}`;
-            markers.push({id, time: trade.entry_time, position: "belowBar", shape: "arrowUp", color: colors.up, text: "Buy"});
+            markers.push({id, time: trade.entry_time, position: shortReplay ? "aboveBar" : "belowBar",
+                shape: shortReplay ? "arrowDown" : "arrowUp", color: shortReplay ? colors.down : colors.up,
+                text: shortReplay ? "Sell short" : "Buy"});
             if (trade.exit_date) tradeMarkers.set(id, {trade, exit: false});
         }
         const end = trade.exit_time ?? trade.mark_time;
@@ -370,16 +400,17 @@ function drawMonth(month, focusDay, focusTime, tradeWindow) {
             const source = adjustment.source ?? 3;
             const time = source === 3 ? adjustment.candle_time : adjustment.effective_time;
             if (scopedBars.has(time)) {
-                markers.push({time, position: "belowBar", shape: "circle",
+                markers.push({time, position: shortReplay ? "aboveBar" : "belowBar", shape: "circle",
                     color: colors.down, text: `Exit ${source} stop ${price(adjustment.new_stop)}`});
             }
         }
         if (starts.has(trade.exit_date)) {
             const {session} = starts.get(trade.exit_date);
             const id = `exit-${trade.entry_time}`;
+            const label = shortReplay ? `Buy to cover · ${exitName(trade)}` : exitMarkers[trade.exit_reason];
             markers.push({id, time: Math.min(trade.exit_time, session.close_utc - STEP),
-                position: "aboveBar", shape: "arrowDown", color: colors.down,
-                text: exitMarkers[trade.exit_reason] + (trade.ambiguous ? " · ambiguous" : "")});
+                position: shortReplay ? "belowBar" : "aboveBar", shape: shortReplay ? "arrowUp" : "arrowDown",
+                color: shortReplay ? colors.up : colors.down, text: label + (trade.ambiguous ? " · ambiguous" : "")});
             tradeMarkers.set(id, {trade, exit: true});
         }
     }
@@ -411,45 +442,60 @@ function jump(day, time, description, tradeWindow, entryDay) {
 function jumpIntradayTrade(trade, exit) {
     const entryDay = trade.date ?? trade.entry_date;
     if (trade.exit_time == null) {
-        jump(entryDay, trade.entry_time, `Open entry · ${entryLabel(trade)} · ${timestamp(trade.entry_time)}`);
+        jump(entryDay, trade.entry_time, `${shortReplay ? "Open short entry" : "Open entry"} · ${entryLabel(trade)} · ${timestamp(trade.entry_time)}`);
         return;
     }
     const day = exit ? trade.exit_date : entryDay;
     const time = exit ? trade.exit_time : trade.entry_time;
-    const index = tradeChartSessions.findIndex(session => session.date === day);
-    const before = Math.min(Math.max(index, 0), tradeSessionsBefore);
-    const after = index < 0 ? 0 : Math.min(tradeChartSessions.length - index - 1, tradeSessionsAfter);
-    const window = index < 0 ? undefined : tradeChartSessions.slice(index - before, index + after + 1);
+    const {before, after, window} = tradeWindowForDay(day);
     const shortfall = before < tradeSessionsBefore || after < tradeSessionsAfter
         ? ` · Cache coverage: ${before} of ${tradeSessionsBefore} prior, ${after} of ${tradeSessionsAfter} following sessions`
         : "";
-    jump(day, time, `${exit ? "Exit" : "Entry"}: ${timestamp(time)} · ${exitName(trade)}`
+    const action = shortReplay ? (exit ? "Buy to cover" : "Sell short") : (exit ? "Exit" : "Entry");
+    jump(day, time, `${action}: ${timestamp(time)} · ${exitName(trade)}`
         + ` · ${entryLabel(trade)}` + (trade.ambiguous ? " · Ambiguous path: simulated entry then stop" : "")
         + shortfall, window, entryDay);
 }
 
+function tradeWindowForDay(day) {
+    const index = tradeChartSessions.findIndex(session => session.date === day);
+    const before = Math.min(Math.max(index, 0), tradeSessionsBefore);
+    const after = index < 0 ? 0 : Math.min(tradeChartSessions.length - index - 1, tradeSessionsAfter);
+    const window = index < 0 ? undefined : tradeChartSessions.slice(index - before, index + after + 1);
+    return {before, after, window};
+}
+
+function readDailySnapshot() {
+    if (dailySnapshot === undefined) dailySnapshot = JSON.parse(get("report-daily-data").textContent);
+    return dailySnapshot;
+}
+
 function initializeDailyChart() {
-    if (dailySnapshot !== undefined) return;
-    dailySnapshot = JSON.parse(get("report-daily-data").textContent);
+    if (dailyChartInitialized) return;
+    dailyChartInitialized = true;
+    const snapshot = readDailySnapshot();
     const host = get("daily-chart-host");
-    if (!dailySnapshot?.bars?.length) {
+    if (!snapshot?.bars?.length) {
         const notice = get("daily-availability");
         notice.hidden = false;
         notice.textContent = "No daily candles available in the report's cache.";
         return;
     }
-    dailyBarDates = new Set(dailySnapshot.bars.map(bar => bar.time));
+    dailyBarDates = new Set(snapshot.bars.map(bar => bar.time));
     host.append(get("report-daily-widget").content.cloneNode(true));
     host.hidden = false;
-    dailyChart = createDailyChart(host, dailySnapshot);
+    dailyChart = createDailyChart(host, snapshot, earningsDates);
+    dailyChart.setEarningsVisible(earningsToggle.checked);
 }
 
 function dailyTradeFills(trade, selectedExit = null) {
     const fills = [{date: trade.date ?? trade.entry_date, price: trade.entry_price, side: "entry",
-        selected: selectedExit === false, label: entryLabel(trade)}];
+        selected: selectedExit === false, buy: !shortReplay,
+        label: (shortReplay ? "Sell short · " : "") + entryLabel(trade)}];
     if (trade.exit_date) {
         fills.push({date: trade.exit_date, price: trade.exit_price, side: "exit",
-            selected: selectedExit === true, label: exitName(trade) ?? "Exit"});
+            selected: selectedExit === true, buy: shortReplay,
+            label: (shortReplay ? "Buy to cover · " : "") + (exitName(trade) ?? "Exit")});
     }
     return fills;
 }
@@ -507,7 +553,7 @@ function drawDailyTrade(trade, exit) {
     details.replaceChildren();
     const summary = document.createElement("p");
     summary.textContent = `${entryLabel(trade)} · Daily coverage: ${before} of 20 prior sessions`
-        + (trade.exit_date ? `, ${after} of 40 after exit` : " · Open position")
+        + (trade.exit_date ? `, ${after} of 40 after exit` : ` · ${openPositionName}`)
         + (missing ? ` · ${missing} missing during the holding period` : "");
     details.append(summary);
     const ledger = document.createElement("ul");
@@ -519,7 +565,7 @@ function drawDailyTrade(trade, exit) {
     for (const fill of fills) {
         const isExit = fill.side === "exit";
         const time = isExit ? trade.exit_time : trade.entry_time;
-        const label = isExit ? "Exit" : "Entry";
+        const label = shortReplay ? (isExit ? "Buy to cover" : "Sell short") : (isExit ? "Exit" : "Entry");
         addDetail(`${label}${fill.selected ? " (selected)" : ""} · ${timestamp(time)} ET · ${price(fill.price)}`
             + (dailyBarDates?.has(fill.date) ? "" : " · Daily candle missing"));
         ledger.lastElementChild.append(" ", button(`Show ${fill.side} on 5 min`, () => {
@@ -528,7 +574,7 @@ function drawDailyTrade(trade, exit) {
         }));
     }
     if (!trade.exit_date) addDetail(`Report mark · ${timestamp(trade.mark_time)} ET · ${price(trade.mark_price)}`);
-    addDetail(`Initial protective stop · ${price(trade.initial_stop)}`);
+    addDetail(`${shortReplay ? "Initial buy-to-cover stop" : "Initial protective stop"} · ${price(trade.initial_stop)}`);
     for (const item of adjustments) {
         addDetail(`${stopName(item.source ?? 3)} stop effective · ${timestamp(item.effective_time)} ET · `
             + `${price(item.old_stop)} → ${price(item.new_stop)}`);
@@ -669,8 +715,8 @@ function drawOpenPosition() {
     const mark = `Unrealized P&L ${money(position.unrealized_pnl)} at ${price(position.mark_price)} on ${timestamp(position.mark_time)}`;
     const queuedStop = position.pending_stop == null ? "" : ` · Queued Exit 3 stop ${price(position.pending_stop)}`;
     const details = document.createElement("p");
-    details.textContent = `Open position · ${entryLabel(position)} · ${position.entry_date} ${clockTime(position.entry_time)} · ${count.format(position.shares)} shares`
-        + ` at ${price(position.entry_price)} · Active stop ${price(position.active_stop)} (${stopName(position.active_stop_source)})${queuedStop} · ${mark}`;
+    details.textContent = `${openPositionName} · ${entryLabel(position)} · ${position.entry_date} ${clockTime(position.entry_time)} · ${count.format(position.shares)} shares`
+        + ` at ${price(position.entry_price)} · ${shortReplay ? "Buy-to-cover stop" : "Active stop"} ${price(position.active_stop)} (${stopName(position.active_stop_source)})${queuedStop} · ${mark}`;
     summary.append(details, button("Show open entry", () => jumpTrade(position, false)));
 }
 
@@ -705,7 +751,7 @@ function drawScenario() {
     const entry5Active = active.entry_numbers?.includes(5);
     const emaEntryActive = entry3Active || entry4Active;
     const managed = active.id === "trailing_stop";
-    const firstWindow = entry1Active ? ` · Entry 1 bull window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
+    const firstWindow = entry1Active ? ` · Entry 1 ${shortReplay ? "bear" : "bull"} window ${entry.entry1_start_time}–${entry.entry1_end_time} ET` : "";
     const secondWindow = entry2Active ? ` · Entry 2 prior-session bull window ${entry2.start_time}–${entry2.end_time} ET`
         + ` · Five-minute Volume Ratio > ${entry2.min_volume_ratio}× · Daily Volume Ratio > 1×` : "";
     const entry3Start = entry3?.start_time ?? "09:30";
@@ -752,7 +798,7 @@ function drawScenario() {
     const expiry = (sameDay ? `${sameDayLabel} orders expire at the regular-session close. ` : "")
         + (overnight ? `${overnightLabel} expire at 09:35 ET the next NYSE session. ` : "");
     const exit3Scope = (emaEntryActive || entry5Active) && exit3Summary && (entry1Active || entry2Active)
-        ? ` Exit 3 applies to ${entry2Active ? "Entries 1 and 2" : "Entry 1"}.` : "";
+        ? ` Exit 3 applies to ${entry1Active && entry2Active ? "Entries 1 and 2" : `Entry ${entry1Active ? 1 : 2}`}.` : "";
     get("parameters").textContent = `${c.start} through ${c.end}` + firstWindow
         + secondWindow + entry3Parameters + entry4Parameters + entry5Parameters
         + ` · ${money(account.starting_balance)} start · ${account.risk_pct}% planned risk`;
@@ -801,7 +847,7 @@ function drawScenario() {
     drawOpenPosition();
     const pending = active.pending_entry;
     get("pending-entry").textContent = pending
-        ? `Pending buy stop at cutoff · ${entryLabel(pending)} · ${price(pending.trigger)} · Expires ${timestamp(pending.expiry_time)} ET` : "";
+        ? `Pending ${entryOrderName.toLowerCase()} at cutoff · ${entryLabel(pending)} · ${price(pending.trigger)} · Expires ${timestamp(pending.expiry_time)} ET` : "";
     const picker = get("month");
     const previous = picker.value;
     const months = Object.keys(data.months).filter(month => scenarioSessions(month).length);
@@ -811,6 +857,15 @@ function drawScenario() {
     else if (selectedTrade) jumpIntradayTrade(selectedTrade.trade, selectedTrade.exit);
 }
 
+if (shortReplay) {
+    get("summary-heading").textContent += " · Short";
+    get("upper-key").textContent = "Daily upper";
+    get("lower-key").textContent = "Daily lower · Bear signal";
+    get("entry-order-key").textContent = entryOrderName;
+    get("protective-stop-key").textContent = "Buy-to-cover stop (dashed line or single-bar dot)";
+    get("gap-cost-note").textContent = "Adverse gap vs. trigger/stop measures a short sale below its trigger "
+        + "and a buy to cover above its protective stop at an opening print.";
+}
 if (combined) {
     get("scenario-label").textContent = "Entry";
     get("scenario-heading").textContent = "Entry";
@@ -819,7 +874,7 @@ if (combined) {
 for (const item of summaryRows) {
     get("scenario").add(new Option(item.label, item.id));
     const stats = item.stats;
-    const label = stats.open_position ? `${item.label} · Open position` : item.label;
+    const label = stats.open_position ? `${item.label} · ${openPositionName}` : item.label;
     addRow(get("scenarios").tBodies[0], [label, count.format(stats.trades), money(stats.net_pnl),
         pct(stats.return_pct), pct(stats.max_drawdown_pct), pct(stats.win_rate), profitFactor(stats.profit_factor), money(stats.commission),
         money(stats.slippage), money(stats.gap_slippage), count.format(stats.ambiguous),
@@ -839,19 +894,24 @@ const exit3LastDay = data.settings.exit3_max_holding_days ?? 9;
 let exit3Summary = "";
 if (data.settings.trailing_stop) {
     exit3Summary = exit3LastDay < 3 ? " Exit 3 has no eligible holding days with the configured cutoff."
-        : ` Exit 3 can raise the stop once per NYSE session from the 09:45 ET candle, during holding days 3–${exit3LastDay}.`
-            + " The raise takes effect on the next regular bar.";
+        : ` Exit 3 can ${shortReplay ? "lower" : "raise"} the stop once per NYSE session from the 09:45 ET candle, during holding days 3–${exit3LastDay}.`
+            + (shortReplay ? " It takes effect on the next regular bar." : " The raise takes effect on the next regular bar.");
 }
-const entry1Execution = "After a bull close above daily Upper, VWAP must confirm and still be above Upper at the first eligible bear close. "
-    + `The buy stop uses the session high through that candle plus ${entry.entry_atr_buffer} × ATR(20). `
-    + "Initial stop uses the signal session's daily Lower rounded down to the configured tick. ";
-const orderExecution = expiry => "Entries require a flat account with no working order. The cyan buy-stop line runs from submission to fill or expiry. "
+const entry1Execution = shortReplay
+    ? "After a bear close below daily Lower, VWAP must confirm and still be below Lower at the first eligible bull close. "
+        + `The sell stop uses the session low through that candle minus ${entry.entry_atr_buffer} × ATR(20), rounded down to the tick. `
+        + "The initial buy-to-cover stop uses the signal session's daily Upper, rounded up to the tick. "
+    : "After a bull close above daily Upper, VWAP must confirm and still be above Upper at the first eligible bear close. "
+        + `The buy stop uses the session high through that candle plus ${entry.entry_atr_buffer} × ATR(20). `
+        + "Initial stop uses the signal session's daily Lower rounded down to the configured tick. ";
+const orderExecution = expiry => "Entries require a flat account with no working order. "
+    + `The cyan ${shortReplay ? "sell-stop" : "buy-stop"} line runs from submission to fill or expiry. `
     + "Orders activate on the next eligible regular-session bar. " + expiry + "Slippage is at least "
     + `$${data.settings.account_exact?.slippage_floor ?? account.slippage_floor} or ${account.slippage_bps} bp per fill. `
     + "Ambiguous five-minute paths assume entry then stop. "
     + "Gaps, costs and slippage can raise losses above the sizing budget.";
 const dailyExitSummary = data.settings.exit4 || data.settings.exit5
-    ? " Enabled daily exit rules use completed daily bars. A higher stop can take effect at the next NYSE open." : "";
+    ? ` Enabled daily exit rules use completed daily bars. A ${shortReplay ? "lower" : "higher"} stop can take effect at the next NYSE open.` : "";
 get("provenance").textContent = JSON.stringify({settings: data.settings, fingerprints: data.fingerprints, coverage: c}, null, 2);
 benchmark.setData(data.benchmark);
 get("scenario").addEventListener("change", drawScenario);

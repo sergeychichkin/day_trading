@@ -4,6 +4,7 @@ intraday_cache = "../data/stock_history/stocks_2007_to_2026-11-27_sierra/CSCO/ef
 daily_cache = "../data/stock_history/stocks_2007_to_2026-11-27_sierra/CSCO/eff0ae20b9794b03-slots/replay/CSCO/daily.json"
 
 [entry1]
+enabled = true
 entry1_start_time = "09:30"
 entry1_end_time = "09:40"
 entry_atr_buffer = 0.3

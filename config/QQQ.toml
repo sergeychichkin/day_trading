@@ -4,6 +4,7 @@ intraday_cache = "../data/etf_history/qqq_tws_sierra_2026-11-27/replay/QQQ/intra
 daily_cache = "../data/etf_history/qqq_tws_sierra_2026-11-27/replay/QQQ/daily.json"
 
 [entry1]
+enabled = true
 entry1_start_time = "09:30"
 entry1_end_time = "09:40"
 entry_atr_buffer = 0.3

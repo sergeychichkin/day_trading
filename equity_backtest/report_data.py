@@ -1,7 +1,9 @@
-"""Prepare daily chart data from the replay's already-read price snapshot."""
+"""Prepare local chart annotations and daily data for the replay report."""
 
+import csv
 from datetime import date, timedelta
 from math import isfinite
+from pathlib import Path
 
 from pandas import Timestamp
 
@@ -22,6 +24,24 @@ def _date_or_none(value):
     except ValueError:
         return None
     return day if day.isoformat() == value and _CALENDAR_FIRST <= day <= _CALENDAR_LAST else None
+
+
+def stock_earnings_dates(intraday_cache: Path, ticker: str) -> list[str]:
+    root = next((parent for parent in intraday_cache.parents if parent.name == "stock_history"), None)
+    if root is None:
+        return []
+    dates = set()
+    for path in root.glob(f"*/earnings/{ticker}.csv"):
+        try:
+            with path.open(encoding="utf-8-sig", newline="") as file:
+                rows = csv.reader(file)
+                if next(rows, None) != ["earnings_date"]:
+                    continue
+                valid = {row[0] for row in rows if len(row) == 1 and _date_or_none(row[0]) is not None}
+        except (OSError, UnicodeError, csv.Error):
+            continue
+        dates.update(valid)
+    return sorted(dates)
 
 
 def _finite(value) -> bool:

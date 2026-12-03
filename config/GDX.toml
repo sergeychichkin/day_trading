@@ -4,6 +4,7 @@ intraday_cache = "../data/etf_history/etf_2007_to_2026-11-27/replay/GDX/intraday
 daily_cache = "../data/etf_history/etf_2007_to_2026-11-27/replay/GDX/daily.json"
 
 [entry1]
+enabled = true
 entry1_start_time = "09:30"
 entry1_end_time = "09:40"
 entry_atr_buffer = 0.3

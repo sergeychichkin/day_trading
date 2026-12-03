@@ -20,6 +20,15 @@ def capture_price(page):
                         const chart = library.createChart(element, options);
                         window.reportCharts ??= {};
                         window.reportCharts[element.id] = chart;
+                        const makeHistogram = chart.addHistogramSeries.bind(chart);
+                        chart.addHistogramSeries = options => {
+                            const series = makeHistogram(options);
+                            if (options.priceScaleId === 'earnings') {
+                                window.reportEarningsSeries ??= {};
+                                window.reportEarningsSeries[element.id] = series;
+                            }
+                            return series;
+                        };
                         if (element.id === 'daily-chart') {
                             window.dailyTradeSeries = new Set();
                             const makeCandles = chart.addCandlestickSeries.bind(chart);
@@ -65,7 +74,9 @@ def capture_price(page):
                             const series = makeVolume(opts);
                             const setData = series.setData.bind(series);
                             series.setData = points => {
-                                window.spyVolume = {points, scale: series.options().priceScaleId};
+                                if (opts.priceScaleId === 'volume') {
+                                    window.spyVolume = {points, scale: series.options().priceScaleId};
+                                }
                                 return setData(points);
                             };
                             return series;
@@ -88,6 +99,138 @@ def capture_price(page):
             },
         });
     """)
+
+
+def test_report_marks_earnings_announcement_dates_offline(page, replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.report_5m import write_report
+
+    _, daily, config = replay_files
+    snapshot = json.loads(daily.read_bytes())
+    for row in snapshot["bars"]:
+        row["volume"] = 100
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    data = run(load_settings(config), date(2025, 11, 26), date(2025, 12, 1))
+    data["ticker"] = "AAPL"
+    data["earnings_dates"] = ["2025-11-25", "2025-11-26", "2025-11-28", "2025-11-29"]
+    data["daily_chart"]["bars"] = [
+        bar for bar in data["daily_chart"]["bars"] if bar["time"] not in {"2025-11-25", "2025-11-26"}
+    ]
+    expected_times = [session["bars"][0]["time"] for session in data["months"]["2025-11"]]
+    context_time = next(session["bars"][0]["time"] for session in data["chart_context"]
+                        if session["date"] == "2025-11-25")
+    output = tmp_path / "earnings.html"
+    write_report(output, data)
+
+    capture_price(page)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+    page.locator("#month").select_option("2025-11")
+    toggle = page.get_by_role("checkbox", name="Earnings", exact=True)
+    expect(toggle).to_be_checked()
+    assert page.evaluate("reportEarningsSeries.price.data().map(point => point.time)") == expected_times
+    assert page.evaluate("reportEarningsSeries.price.options().priceScaleId") == "earnings"
+    assert page.evaluate("spyVolume.scale") == "volume"
+    candles = page.evaluate("spyCandles.map(bar => bar.time)")
+    markers = page.evaluate("spyMarkers")
+
+    toggle.uncheck()
+    page.get_by_role("button", name="1 day", exact=True).click()
+    assert page.evaluate("reportEarningsSeries['daily-chart'].data().map(point => point.time)") == ["2025-11-28"]
+    assert page.evaluate("reportEarningsSeries['daily-chart'].options().visible") is False
+    toggle.check()
+    assert page.evaluate("Object.values(reportEarningsSeries).every(series => series.options().visible)") is True
+    toggle.uncheck()
+    page.get_by_role("button", name="5 min", exact=True).click()
+    assert page.evaluate("spyCandles.map(bar => bar.time)") == candles
+    assert page.evaluate("spyMarkers") == markers
+    page.locator("#month").select_option("2025-12")
+    assert page.evaluate("reportEarningsSeries.price.data()") == []
+    page.locator("#month").select_option("2025-11")
+    assert page.evaluate("reportEarningsSeries.price.options().visible") is False
+    page.locator("#trades tbody tr").first.press("Enter")
+    assert page.evaluate("reportEarningsSeries.price.data().map(point => point.time)") == [context_time, *expected_times]
+    assert page.evaluate("reportEarningsSeries.price.options().visible") is False
+
+    for case in data["scenarios"]:
+        case["trades"] = []
+    data["earnings_dates"] = ["2025-11-25", "2025-11-29"]
+    write_report(output, data, replace_existing=True)
+    page.reload()
+    expect(toggle).to_be_hidden()
+
+
+def test_short_offline_report_labels_sell_and_cover(page, replay_files, tmp_path):
+    from equity_backtest.backtest_5m import load_settings, run
+    from equity_backtest.report_5m import write_report
+
+    _, daily, config = replay_files
+    snapshot = json.loads(daily.read_bytes())
+    for bar in snapshot["bars"]:
+        bar["volume"] = 100
+    daily.write_text(json.dumps(snapshot), encoding="utf-8")
+    day = date(2025, 11, 26)
+    data = run(load_settings(config), day, day)
+    data["direction"] = "short"
+    data["earnings_dates"] = [str(day)]
+    data["scenarios"] = [data["scenarios"][0]]
+    case = data["scenarios"][0]
+    trade, = case["trades"]
+    adjustment = {
+        "candle_time": trade["entry_time"] + 300, "effective_time": trade["entry_time"] + 600,
+        "old_stop": 110, "new_stop": 108, "source": 3, "prior_session_count": 2,
+    }
+    trade.update(initial_stop=110, stop_adjustments=[adjustment])
+    for session in data["months"]["2025-11"]:
+        session["prior_uppers"] = [{"date": "2025-11-25", "upper": 108, "status": "verified"}]
+    case["events"].insert(-1, {
+        "time": adjustment["effective_time"], "date": str(day), "action": "stop_adjusted",
+        "detail": "Exit 3 lowered stop from 110 to 108", "adjustment": adjustment,
+    })
+    output = tmp_path / "short.html"
+    write_report(output, data)
+    capture_price(page)
+    page.context.set_offline(True)
+    page.goto(output.as_uri())
+
+    expect(page.locator("h1")).to_contain_text("Short")
+    expect(page.locator("#summary-heading")).to_contain_text("Short")
+    expect(page.locator("#execution")).to_contain_text("sell stop")
+    expect(page.locator("#gap-cost-note")).to_have_text(
+        "Adverse gap vs. trigger/stop measures a short sale below its trigger and a buy to cover "
+        "above its protective stop at an opening print."
+    )
+    expect(page.locator("#orders")).to_contain_text("Prior daily uppers 2025-11-25 108 (verified)")
+    expect(page.locator("#orders")).to_contain_text("lowered stop")
+    expect(page.get_by_role("checkbox", name="Earnings")).to_be_checked()
+    assert page.evaluate("'Sell stop' in spyNamedSeries")
+    markers = page.evaluate("spyMarkers.map(({text, shape}) => [text, shape])")
+    assert ["Sell short", "arrowDown"] in markers
+    assert ["Buy to cover · Same-day close", "arrowUp"] in markers
+
+    page.get_by_role("button", name="1 day", exact=True).click()
+    page.locator("#trades tbody tr").first.press("Enter")
+    expect(page.locator("#daily-trade-details")).to_contain_text("Sell short (selected)")
+    assert page.evaluate("dailyCandles.markers().map(marker => marker.text)") == [
+        "Sell short · Entry 1", "Buy to cover · Same-day close",
+    ]
+    page.get_by_role("button", name="Show exit on 5 min").click()
+    expect(page.locator("#selected-trade")).to_contain_text("Buy to cover")
+
+    case["trades"] = []
+    case["pending_entry"] = {"entry_number": 1, "trigger": 97, "expiry_time": trade["exit_time"],
+                             "mark_time": trade["exit_time"]}
+    write_report(output, data, replace_existing=True)
+    page.reload()
+    expect(page.locator("#pending-entry")).to_contain_text("Pending sell stop")
+    case["pending_entry"] = None
+    case["open_position"] = {**trade, "entry_date": str(day), "exit_time": None, "exit_date": None,
+                             "mark_time": trade["exit_time"], "mark_price": 98, "unrealized_pnl": 90,
+                             "active_stop": 108}
+    write_report(output, data, replace_existing=True)
+    page.reload()
+    expect(page.locator("#open-position")).to_contain_text("Open short position")
+    expect(page.locator("#open-position")).to_contain_text("Buy-to-cover stop")
 
 
 @pytest.mark.parametrize("expires_at_close", [False, True])

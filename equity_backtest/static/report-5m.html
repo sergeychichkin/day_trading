@@ -58,6 +58,9 @@
             <button id="show-five-minute" type="button" aria-pressed="true">5 min</button>
             <button id="show-one-day" type="button" aria-pressed="false">1 day</button>
         </div>
+        <label id="earnings-control" title="Earnings announcement dates" hidden>
+            <input type="checkbox" id="show-earnings" checked> Earnings
+        </label>
     </div>
     <div id="intraday-view">
     <div class="toolbar">
@@ -67,10 +70,10 @@
         <span class="atr-control"><input type="checkbox" id="low-atr"><label for="low-atr">Low −</label>
             <input type="number" id="low-atr-multiplier" min="0" step="any" aria-label="Low ATR multiplier"> ATR</span>
     </div>
-    <p class="key"><span class="signal">Daily upper · Bull signal</span><span class="benchmark">Daily lower</span>
+    <p class="key"><span class="signal" id="upper-key">Daily upper · Bull signal</span><span class="benchmark" id="lower-key">Daily lower</span>
         <span class="stress">Session VWAP</span><span class="base">Volume SMA(20)</span>
-        <span class="buy-stop">Buy stop</span>
-        <span class="negative">Protective stop (dashed line or single-bar dot)</span></p>
+         <span class="buy-stop" id="entry-order-key">Buy stop</span>
+         <span class="negative" id="protective-stop-key">Protective stop (dashed line or single-bar dot)</span></p>
     <p id="chart-legend"></p><div id="price"></div>
     </div>
     <div id="daily-view" class="report-daily-chart" hidden>
@@ -118,8 +121,8 @@
        adjustments to positions or orders.</p>
     <p>IBKR Pro Fixed uses $0.005 per share per executed order, a $1 minimum and a 1% trade-value cap.
        Venue and regulatory fees are excluded. Net P&amp;L already reflects opening gaps, adverse slippage and commissions;
-        the cost columns are not additional deductions. “Adverse gap vs. trigger/stop” measures entry overshoot
-        above the trigger and exit shortfall below the protective stop at an opening print. Other overnight
+         the cost columns are not additional deductions. <span id="gap-cost-note">“Adverse gap vs. trigger/stop” measures entry overshoot
+         above the trigger and exit shortfall below the protective stop at an opening print.</span> Other overnight
         price movement is included in P&amp;L. The benchmark excludes trading costs.</p>
     <details><summary>Settings, input fingerprints and coverage</summary><pre id="provenance"></pre></details>
 </section>

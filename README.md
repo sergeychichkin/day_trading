@@ -46,6 +46,13 @@ The report opens on **Combined**. The **Entry** dropdown lists the same filled e
 
 In **Combined**, the report counts and displays skip reasons for each entry, including when multiple entries skip in the same session.
 
+Stock reports use local announcement dates from
+`data/stock_history/*/earnings/<TICKER>.csv`. The yellow divider marks the
+announcement day's daily candle and its first regular-session five-minute
+candle. It marks the date, not the release time. The **Earnings** checkbox
+controls both charts and is available when at least one date can be plotted.
+Dates without a matching candle are omitted from that chart.
+
 ```powershell
 .\.venv\Scripts\python.exe -m equity_backtest.backtest_5m --config config/SPY.toml --start 2020-01-01 --end 2020-12-31 --output output/SPY_5m_2020.html
 ```
@@ -72,11 +79,47 @@ Moving `--start` into an existing trade's dates starts a fresh replay.
 
 ### Entry 1
 
+Set `enabled = false` under `[entry1]` to disable Entry 1. If omitted, it defaults to `true`.
+
 1. The first bull candle to close above daily Upper in the configured window starts the setup. Wait for session VWAP to be strictly above Upper, then take the first bear candle at or after confirmation. VWAP may confirm on the breakout or bear candle. If VWAP is at or below Upper at that bear close, the setup ends.
 2. Place a buy stop at the regular-session high through the bear candle plus the configured ATR(20) buffer, rounded up to the tick. Size the order using the signal session's Daily Lower as the protective stop, rounded down to the tick. A missing or invalid stop prevents submission.
 3. The buy stop becomes eligible on the next regular-session bar and expires at 9:35 a.m. New York time the next NYSE session. The next session's 9:30 candle can fill it. The report's cyan buy-stop line ends at the fill candle or expiry. An order still active at the replay cutoff is shown as pending.
 
 Set `entry1_start_time`, `entry1_end_time` and `entry_atr_buffer` under `[entry1]` in the symbol config. The window uses five-minute candle start times in New York and applies to the breakout. TOML accepts `"09:30"` and `09:30:00`.
+
+### Short Entry 1
+
+```powershell
+.\.venv\Scripts\python.exe -m equity_backtest.backtest_5m AAPL --short
+```
+
+Short runs use `config/short/<TICKER>.toml` and write a separate report with
+`_short_` in its default filename. The first run copies
+[`config/short/common.toml`](config/short/common.toml) into a standalone ticker
+file and points it at the existing verified caches. Edit that file to tune the
+short strategy. A custom `--config` can select the short strategy by declaring
+`direction = "short"`. Short mode supports Entry 1 only.
+
+In the configured window, a bearish candle must close below Daily Lower.
+Session VWAP must confirm below Lower and still be below it at the first
+eligible bullish candle's close. Submit a sell stop at the session low through
+that candle minus the five-minute ATR buffer, rounded down to the tick. Use Daily
+Upper, rounded up, for the initial buy-to-cover stop. Entry 1's RID check,
+next-bar activation and 9:35 a.m. ET next-session expiry still apply.
+
+Enabled exits mirror the long rules. Exit 3 uses the first eligible bear whose
+low is above either valid prior Daily Upper and proposes its high plus half
+its five-minute ATR for the next bar. Exit 4 reviews the stop after three
+consecutive daily bull candles, and Exit 5 after the daily EMA20 turns from red
+to green. Both daily rules propose the highest high of their completed
+lookback plus the configured daily ATR buffer for the next NYSE open. Cover
+stops round up; the lowest eligible proposal tightens the stop. The optional
+same-day close and next-session-open exits cover on their usual schedules.
+
+Short P&L is the sale price minus the cover price, times shares, less costs.
+The cash cap limits gross exposure, and short proceeds do not expand buying
+power. The model does not simulate borrow availability or fees, short-sale
+restrictions, or margin calls.
 
 ### Entry 2
 

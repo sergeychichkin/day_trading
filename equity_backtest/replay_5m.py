@@ -13,6 +13,7 @@ from .market_time import NEW_YORK, Session
 from .history_5m import STEP, FiveMinuteBar, sessions
 
 ExitMode = Literal["same_day_close", "next_session_open", "trailing_stop"]
+Direction = Literal["long", "short"]
 StopSource = Literal[3, 4, 5]
 
 
@@ -22,6 +23,7 @@ class EntrySettings:
     entry1_end_time: time = time(9, 40)
     entry_atr_buffer: float = 0.25
     max_days_in_rid_range: int = 24
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -181,6 +183,7 @@ class PendingEntry:
     activation_time: int
     expiry_time: int
     entry_number: int = 1
+    direction: Direction = "long"
 
     def event(self, when, action, detail) -> OrderEvent:
         return OrderEvent(when, action, detail, self.trigger, self.stop, self.shares,
@@ -204,6 +207,7 @@ class OpenPosition:
     stop_adjustments: tuple[StopAdjustment, ...] = ()
     active_stop_source: StopSource | None = None
     entry_number: int = 1
+    direction: Direction = "long"
 
     def observe(self, *prices: float | Decimal) -> None:
         values = [_decimal(price) for price in prices]
@@ -264,12 +268,16 @@ def _affordable(shares: int, price: Decimal, budget: Decimal) -> bool:
     return price * shares + _decimal(commission(shares, price)) <= budget
 
 
-def _size(trigger: float, stop: float, equity: float | Decimal, account: AccountSettings) -> tuple[int, Decimal]:
+def _size(trigger: float, stop: float, equity: float | Decimal, account: AccountSettings,
+          direction: Direction = "long") -> tuple[int, Decimal]:
     money = _decimal(equity)
     budget = money * _decimal(account.cash_cap)
     risk = money * _decimal(account.risk_pct) / 100
-    risk_limit = int(risk // (_decimal(trigger) - _decimal(stop)))
-    expense = _decimal(trigger) + _slip(trigger, account)
+    risk_limit = int(risk // abs(_decimal(trigger) - _decimal(stop)))
+    side = -1 if direction == "short" else 1
+    expense = _decimal(trigger) + side * _slip(trigger, account)
+    if expense <= 0:
+        return 0, budget
     lo, hi = 0, min(risk_limit, int(budget // expense))
     while lo < hi:
         mid = (lo + hi + 1) // 2
@@ -291,50 +299,69 @@ def session_vwap_totals(bars: list[FiveMinuteBar]):
 
 
 def _fill_entry(order, bars, offset, account, events):
+    short = order.direction == "short"
+    side = -1 if short else 1
+    order_name = "sell" if short else "buy"
     for index in range(offset, len(bars)):
         bar = bars[index]
         if bar.time >= order.expiry_time:
             break
-        if bar.time < order.activation_time or bar.high < order.trigger:
+        extreme = bar.low if short else bar.high
+        if bar.time < order.activation_time or side * (extreme - order.trigger) < 0:
             continue
-        reference = max(bar.open, order.trigger)
-        entry_price = _decimal(reference) + _slip(reference, account)
+        at_open = side * (bar.open - order.trigger) >= 0
+        reference = bar.open if at_open else order.trigger
+        entry_price = _decimal(reference) + side * _slip(reference, account)
+        if entry_price <= 0:
+            events.append(order.event(bar.time, "rejected", "Modeled entry price is nonpositive"))
+            return None, index
         if not _affordable(order.shares, entry_price, order.budget):
             events.append(order.event(bar.time, "rejected", "Opening gap exceeds buying power"))
             return None, index
-        detail = "Filled at opening reference" if bar.open >= order.trigger else "Intrabar buy-stop touch; time is bar start"
+        detail = "Filled at opening reference" if at_open else f"Intrabar {order_name}-stop touch; time is bar start"
         events.append(order.event(bar.time, "filled", detail))
         position = OpenPosition(order.signal_time, order.bear_time, bar.time, order.trigger, order.stop,
                                 order.shares, entry_price, reference, order.stop, entry_price, entry_price,
-                                entry_number=order.entry_number)
+                                entry_number=order.entry_number, direction=order.direction)
         position.observe(reference)
         return position, index
     return None, None
 
 
-def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, equity,
+def _prepare_entry(number, signal, bar, atr, session_extreme, stop_level, rules, equity,
                    account, session, next_bar_open, events, *, trigger_floor: float | None = None,
-                   stop_source: str | None = None, next_day_entry: bool = True):
+                   stop_source: str | None = None, next_day_entry: bool = True, direction: Direction = "long"):
     submitted = bar.time + STEP
+    short = direction == "short"
+    side = -1 if short else 1
 
     def reject(reason, detail, trigger=None, stop=None, shares=None):
         events.append(OrderEvent(submitted, "rejected", detail, trigger, stop, shares, entry_number=number))
         return None, reason
 
     if atr is None or not math.isfinite(atr) or atr < 0:
-        return reject("atr_unavailable", "ATR(20) not available at the bear close")
-    buffered_high = session_high + rules.entry_atr_buffer * atr
-    trigger = order_price(buffered_high if trigger_floor is None else max(buffered_high, trigger_floor),
-                          account.tick_size, up=True)
+        return reject("atr_unavailable", f"ATR(20) not available at the {'bull' if short else 'bear'} close")
+    tick = Fraction(str(account.tick_size))
+    if short:
+        raw_trigger = Fraction(str(session_extreme)) - Fraction(str(rules.entry_atr_buffer)) * Fraction(str(atr))
+        trigger = float((raw_trigger // tick) * tick) if raw_trigger > 0 else 0
+        if trigger <= 0:
+            return reject("invalid_trigger", "Buffered session low must round to a positive sell-stop price")
+    else:
+        buffered_price = session_extreme + rules.entry_atr_buffer * atr
+        trigger = order_price(buffered_price if trigger_floor is None else max(buffered_price, trigger_floor),
+                              account.tick_size, up=True)
     if number in (1, 3, 4) and stop_level is None:
+        if short:
+            return reject("daily_upper_unavailable", "Signal session daily Upper is unavailable", trigger)
         detail = "Signal session daily Lower is unavailable" if number == 1 else "Order session Daily Lower is unavailable"
         return reject("daily_lower_unavailable", detail, trigger)
-    tick = Fraction(str(account.tick_size))
-    stop = float((Fraction(str(stop_level)) // tick) * tick) if math.isfinite(stop_level) else None
-    stop_label = stop_source or ("Daily Lower" if number == 1 else "Previous session Daily Upper")
-    if stop is None or not 0 < stop < trigger:
-        return reject("invalid_stop", f"{stop_label} must round to a positive stop below the trigger", trigger, stop)
-    shares, budget = _size(trigger, stop, equity, account)
+    stop = float(side * ((side * Fraction(str(stop_level))) // tick) * tick) if math.isfinite(stop_level) else None
+    stop_label = stop_source or ("Daily Upper" if short else "Daily Lower" if number == 1 else "Previous session Daily Upper")
+    if stop is None or min(trigger, stop) <= 0 or side * (trigger - stop) <= 0:
+        relation = "above" if short else "below"
+        return reject("invalid_stop", f"{stop_label} must round to a positive stop {relation} the trigger", trigger, stop)
+    shares, budget = _size(trigger, stop, equity, account, direction)
     if not shares:
         return reject("cash_unavailable", "Position rounds to zero shares", trigger, stop, shares)
 
@@ -347,8 +374,11 @@ def _prepare_entry(number, signal, bar, atr, session_high, stop_level, rules, eq
         if submitted >= session.close_utc:
             activate = upcoming
         expires = upcoming + STEP
-    order = PendingEntry(signal, bar.time, trigger, stop, shares, budget, activate, expires, number)
-    detail = "Buy stop and fixed protective stop" if stop_source is None else f"Buy stop with initial stop from {stop_source}"
+    order = PendingEntry(signal, bar.time, trigger, stop, shares, budget, activate, expires, number, direction)
+    if short:
+        detail = "Sell stop and fixed buy-to-cover stop"
+    else:
+        detail = "Buy stop and fixed protective stop" if stop_source is None else f"Buy stop with initial stop from {stop_source}"
     events.append(order.event(submitted, "submitted", detail))
     return order, None
 
@@ -417,7 +447,12 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                entry2: Entry2Settings | None = None, entry2_prior: Entry2Prior | None = None,
                entry3: Entry3Settings | None = None, entry3_prior: Entry3Prior | None = None,
                entry4_order_rules: Entry3Settings | None = None, entry4_prior: Entry4Prior | None = None,
-               blocked_through: int | None = None, entry1_enabled: bool = True) -> DayResult:
+               blocked_through: int | None = None, entry1_enabled: bool = True,
+               direction: Direction = "long",
+               prior_uppers: tuple[float | None, float | None] = (None, None)) -> DayResult:
+    short = direction == "short"
+    side = -1 if short else 1
+    entry1_enabled = entry1_enabled and entry.enabled
     events: list[OrderEvent] = []
     trades: list[Trade] = []
     entry1_reason = entry2_reason = None
@@ -437,11 +472,11 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         raise ValueError(f"Unknown five-minute exit mode: {exit_mode}")
     if len(atrs) != len(bars):
         raise ValueError("ATR and five-minute bars must be aligned.")
-    if exit_mode != "trailing_stop" or entry2 is None or not entry2.enabled:
+    if short or exit_mode != "trailing_stop" or entry2 is None or not entry2.enabled:
         entry2 = None
     ema_entries = {}
     ema_ready = {}
-    if exit_mode == "trailing_stop":
+    if not short and exit_mode == "trailing_stop":
         if entry3 is not None and entry3.enabled:
             ema_entries[3] = (entry3, entry3_prior)
         if entry4_order_rules is not None:
@@ -452,7 +487,8 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             else:
                 ema_reasons[number] = f"entry{number}_prior_unqualified"
     if exit_mode == "next_session_open" and next_open is None and pending_entry is None:
-        entry1_reason = "next_open_unavailable"
+        if entry.enabled:
+            entry1_reason = "next_open_unavailable"
         return result()
     if position is not None and exit_mode != "trailing_stop":
         raise ValueError("Only the managed-stop scenario carries an open position.")
@@ -484,7 +520,10 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             holding_day = len(sessions(entry_date, session.date))
         level = None
         if exit3_enabled and position.entry_number in (1, 2) and 3 <= holding_day <= exit3_max_holding_days:
-            level = max((value for value in prior_lowers if value is not None), default=None)
+            if short:
+                level = min((value for value in prior_uppers if value is not None), default=None)
+            else:
+                level = max((value for value in prior_lowers if value is not None), default=None)
         trade = _advance(position, session, bars, atrs, 0, account, exit_mode, next_open, events,
                          level=level, last_exit3_day=holding_day == exit3_max_holding_days,
                          opening_stop_candidates=opening_stop_candidates)
@@ -501,7 +540,8 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         if fill_index is None:
             if pending_entry.expiry_time > session.close_utc:
                 return result(pending=pending_entry)
-            events.append(pending_entry.event(pending_entry.expiry_time, "expired", "Buy stop expired without a fill"))
+            order_name = "Sell" if short else "Buy"
+            events.append(pending_entry.event(pending_entry.expiry_time, "expired", f"{order_name} stop expired without a fill"))
             first_signal_time = max(first_signal_time, pending_entry.expiry_time)
         elif position is None:
             first_signal_time = max(first_signal_time, bars[fill_index].time + STEP)
@@ -516,10 +556,13 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                 return result()
 
     if exit_mode == "next_session_open" and next_open is None:
-        entry1_reason = "next_open_unavailable"
+        if entry.enabled:
+            entry1_reason = "next_open_unavailable"
         return result()
-    if entry1_enabled and upper is None and entry2 is None and not ema_entries:
-        entry1_reason = "daily_upper_unavailable"
+    breakout_level = session_lower if short else upper
+    missing_level = "daily_lower_unavailable" if short else "daily_upper_unavailable"
+    if entry1_enabled and breakout_level is None and entry2 is None and not ema_entries:
+        entry1_reason = missing_level
         return result()
     if equity <= 0:
         if entry1_enabled:
@@ -529,44 +572,48 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
         ema_reasons.update(dict.fromkeys(ema_ready, "cash_unavailable"))
         return result()
 
-    daily_upper = _decimal(upper) if upper is not None else None
+    daily_level = _decimal(breakout_level) if breakout_level is not None else None
     signal1 = None
     confirmed = False
-    entry1_done = not entry1_enabled or upper is None
+    entry1_done = not entry1_enabled or breakout_level is None
     if entry1_enabled:
-        entry1_reason = "daily_upper_unavailable" if upper is None else "no_signal"
+        entry1_reason = missing_level if breakout_level is None else "no_signal"
     if entry2_ready:
         entry2_reason = "no_bear"
     ema_reasons.update(dict.fromkeys(ema_ready, "no_bear"))
-    session_high = 0.0
+    session_extreme = math.inf if short else 0.0
     for index, (bar, atr, (weighted, volume)) in enumerate(zip(bars, atrs, session_vwap_totals(bars), strict=True)):
-        session_high = max(session_high, bar.high)
+        session_extreme = min(session_extreme, bar.low) if short else max(session_extreme, bar.high)
         if bar.time < first_signal_time:
             continue
         local = datetime.fromtimestamp(bar.time, NEW_YORK).time()
-        bear = bar.close < bar.open
+        pullback = side * (bar.close - bar.open) < 0
         if not entry1_done:
-            if signal1 is None and entry.entry1_start_time <= local <= entry.entry1_end_time and bar.close > max(bar.open, upper):
+            if (signal1 is None and entry.entry1_start_time <= local <= entry.entry1_end_time
+                    and side * bar.close > max(side * bar.open, side * breakout_level)):
                 signal1 = bar.time
-                events.append(OrderEvent(bar.time + STEP, "signal", "Bull closed above the daily upper level"))
+                detail = "Bear closed below the daily lower level" if short else "Bull closed above the daily upper level"
+                events.append(OrderEvent(bar.time + STEP, "signal", detail))
             if signal1 is not None:
-                above_upper = volume > 0 and weighted > daily_upper * volume
-                confirmed = confirmed or above_upper
-                entry1_reason = "no_bear" if confirmed else "no_vwap_confirmation"
+                vwap_confirmed = volume > 0 and side * weighted > side * daily_level * volume
+                confirmed = confirmed or vwap_confirmed
+                entry1_reason = ("no_bull" if short else "no_bear") if confirmed else "no_vwap_confirmation"
 
-        if not bear:
+        if not pullback:
             continue
         order = None
         if not entry1_done and signal1 is not None and confirmed:
             entry1_done = True
-            if not above_upper:
-                entry1_reason = "vwap_below_upper_at_bear"
+            if not vwap_confirmed:
+                entry1_reason = "vwap_above_lower_at_bull" if short else "vwap_below_upper_at_bear"
             else:
-                order, entry1_reason = _prepare_entry(1, signal1, bar, atr, session_high, session_lower,
-                                                     entry, equity, account, session, next_bar_open, events)
+                stop_level = upper if short else session_lower
+                order, entry1_reason = _prepare_entry(1, signal1, bar, atr, session_extreme, stop_level,
+                                                      entry, equity, account, session, next_bar_open, events,
+                                                      direction=direction)
         if order is None and entry2_ready:
             entry2_ready = False
-            order, entry2_reason = _prepare_entry(2, bars[0].time, bar, atr, session_high, entry2_prior.upper,
+            order, entry2_reason = _prepare_entry(2, bars[0].time, bar, atr, session_extreme, entry2_prior.upper,
                                                   entry2, equity, account, session, next_bar_open, events,
                                                   trigger_floor=entry2_prior.close)
         if order is None:
@@ -575,7 +622,7 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
                     continue
                 del ema_ready[number]
                 order, ema_reasons[number] = _prepare_ema_entry(
-                    number, prior, bar, atr, session_high, session_lower, rules, equity,
+                    number, prior, bar, atr, session_extreme, session_lower, rules, equity,
                     account, session, next_bar_open, events,
                 )
                 if order is not None:
@@ -593,7 +640,8 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
             position, fill_index = _fill_entry(order, bars, index + 1, account, events)
         if fill_index is None:
             if order.expiry_time <= session.close_utc:
-                events.append(order.event(order.expiry_time, "expired", "Buy stop expired without a fill"))
+                order_name = "Sell" if short else "Buy"
+                events.append(order.event(order.expiry_time, "expired", f"{order_name} stop expired without a fill"))
                 return result()
             return result(pending=order)
         if position is None:
@@ -624,8 +672,10 @@ def replay_day(session: Session, bars: list[FiveMinuteBar], atrs: list[float | N
 
 
 def _apply_stop(position, time, candidates, events):
-    winner = max(candidates, key=lambda item: (item.price, -item.source), default=None)
-    if winner is None or winner.price <= position.active_stop:
+    short = position.direction == "short"
+    side = -1 if short else 1
+    winner = max(candidates, key=lambda item: (side * item.price, -item.source), default=None)
+    if winner is None or side * (winner.price - position.active_stop) <= 0:
         return None
     old_stop = position.active_stop
     position.active_stop = winner.price
@@ -633,7 +683,8 @@ def _apply_stop(position, time, candidates, events):
     adjustment = StopAdjustment(winner.trigger_time, time, old_stop, winner.price,
                                 2 if winner.source == 3 else 0, winner.source)
     position.stop_adjustments += (adjustment,)
-    events.append(OrderEvent(time, "stop_adjusted", f"Exit {winner.source} raised stop from {old_stop} to {winner.price}",
+    change = "lowered" if short else "raised"
+    events.append(OrderEvent(time, "stop_adjusted", f"Exit {winner.source} {change} stop from {old_stop} to {winner.price}",
                              position.entry_trigger, winner.price, position.shares, adjustment,
                              entry_number=position.entry_number))
     return winner.source
@@ -641,6 +692,8 @@ def _apply_stop(position, time, candidates, events):
 
 def _advance(position, session, bars, atrs, offset, account, exit_mode, next_open, events, *,
              level=None, last_exit3_day=False, opening_stop_candidates=()) -> Trade | None:
+    short = position.direction == "short"
+    side = -1 if short else 1
     first_eligible = datetime.combine(session.date, time(9, 45), NEW_YORK).timestamp() if level is not None else None
     queued = opening_stop_candidates
     for index in range(offset, len(bars)):
@@ -654,23 +707,24 @@ def _advance(position, session, bars, atrs, offset, account, exit_mode, next_ope
             queued = ()
         stop = position.active_stop
         entry_bar = bar.time == position.entry_time
-        intrabar_entry = entry_bar and bar.open < position.entry_trigger
-        if bar.low <= stop:
-            reference = stop if entry_bar else min(bar.open, stop)
+        intrabar_entry = entry_bar and side * (bar.open - position.entry_trigger) < 0
+        favorable, adverse = (bar.low, bar.high) if short else (bar.high, bar.low)
+        if side * (adverse - stop) <= 0:
+            reference = bar.open if not entry_bar and side * (bar.open - stop) < 0 else stop
             if not intrabar_entry:
                 position.observe(bar.open)
             return _finish(position, bar.time, reference, account, events, "protective_stop",
-                           gap_possible=not entry_bar, ambiguous=intrabar_entry and bar.close > stop)
-        position.observe(bar.high, bar.close if intrabar_entry else bar.low)
+                            gap_possible=not entry_bar, ambiguous=intrabar_entry and side * (bar.close - stop) > 0)
+        position.observe(favorable, bar.close if intrabar_entry else adverse)
         atr = atrs[index]
-        if (first_eligible is not None and bar.time >= first_eligible and bar.close > bar.open
-                and bar.high < level and atr is not None and math.isfinite(atr) and atr >= 0):
+        if (first_eligible is not None and bar.time >= first_eligible and side * (bar.close - bar.open) > 0
+                and side * (favorable - level) < 0 and atr is not None and math.isfinite(atr) and atr >= 0):
             if last_exit3_day and bar.time + STEP >= session.close_utc:
                 continue
             tick = Fraction(str(account.tick_size))
-            raw_stop = Fraction(str(bar.low)) - Fraction(str(atr)) / 2
-            candidate = float((raw_stop // tick) * tick)
-            if candidate > stop:
+            raw_stop = side * Fraction(str(adverse)) - Fraction(str(atr)) / 2
+            candidate = float(side * (raw_stop // tick) * tick)
+            if side * (candidate - stop) > 0:
                 position.pending_stop = StopCandidate(3, bar.time, candidate)
                 first_eligible = None
     if exit_mode == "trailing_stop" or (exit_mode == "next_session_open" and next_open is None):
@@ -682,27 +736,31 @@ def _advance(position, session, bars, atrs, offset, account, exit_mode, next_ope
 
 
 def _finish(position, exit_time, exit_reference, account, events, reason, *,
-            gap_possible=False, ambiguous=False) -> Trade:
+             gap_possible=False, ambiguous=False) -> Trade:
+    side = -1 if position.direction == "short" else 1
     stop, shares, entry_price = position.active_stop, position.shares, position.entry_price
     exit_raw = _decimal(exit_reference)
-    exit_price = exit_raw - _slip(exit_reference, account)
+    exit_price = exit_raw - side * _slip(exit_reference, account)
     if exit_price <= 0:
         raise ValueError("Modeled exit price is nonpositive; check the slippage settings.")
     fees = _decimal(commission(shares, entry_price)) + _decimal(commission(shares, exit_price))
-    exit_gap = max(Decimal(0), _decimal(stop) - exit_raw) if gap_possible else Decimal(0)
+    exit_gap = max(Decimal(0), side * (_decimal(stop) - exit_raw)) if gap_possible else Decimal(0)
     entry_raw = _decimal(position.entry_reference)
     position.observe(exit_raw, exit_price)
-    risk = entry_price - _decimal(position.initial_stop)
+    risk = side * (entry_price - _decimal(position.initial_stop))
+    favorable, adverse = (position.low, position.high) if side == -1 else (position.high, position.low)
     source = position.active_stop_source if reason == "protective_stop" else None
     detail = (f"Exit {source}" if source is not None else "Initial SL") if reason == "protective_stop" else reason
+    if side == -1:
+        detail = "Buy to cover · " + detail
     events.append(OrderEvent(exit_time, "closed", detail, position.entry_trigger, stop, shares,
                              entry_number=position.entry_number))
     return Trade(
         position.signal_time, position.bear_time, position.entry_time, exit_time, position.entry_trigger,
         position.initial_stop, float(entry_price), float(exit_price), shares,
-        (exit_price - entry_price) * shares - fees, float(fees),
-        float((entry_price - entry_raw + exit_raw - exit_price) * shares),
-        float((entry_raw - _decimal(position.entry_trigger) + exit_gap) * shares), reason, ambiguous,
-        float((position.high - entry_price) / risk), float((entry_price - position.low) / risk),
+        side * (exit_price - entry_price) * shares - fees, float(fees),
+        float(side * (entry_price - entry_raw + exit_raw - exit_price) * shares),
+        float((side * (entry_raw - _decimal(position.entry_trigger)) + exit_gap) * shares), reason, ambiguous,
+        float(side * (favorable - entry_price) / risk), float(side * (entry_price - adverse) / risk),
         position.stop_adjustments, source, position.entry_number,
     )

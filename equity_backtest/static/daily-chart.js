@@ -1,6 +1,18 @@
 "use strict";
 
-function createDailyChart(root, snapshot) {
+function addEarningsDividers(chart) {
+    const series = chart.addHistogramSeries({
+        priceScaleId: "earnings",
+        priceLineVisible: false,
+        lastValueVisible: false,
+        color: "rgba(253, 224, 71, 0.28)",
+        autoscaleInfoProvider: () => ({priceRange: {minValue: 0, maxValue: 1}}),
+    });
+    chart.priceScale("earnings").applyOptions({visible: false, scaleMargins: {top: 0, bottom: 0}});
+    return series;
+}
+
+function createDailyChart(root, snapshot, earningsDates = new Set()) {
     const get = id => root.querySelector(`#daily-${id}`);
     const monthPicker = get("month");
     const coverage = get("coverage");
@@ -71,6 +83,7 @@ function createDailyChart(root, snapshot) {
     }
     for (const chart of charts) chart.timeScale().subscribeSizeChange(alignPriceScales);
     const quiet = {lastValueVisible: false, priceLineVisible: false};
+    const earningsDividers = earningsDates.size ? addEarningsDividers(priceChart) : null;
     const candles = priceChart.addCandlestickSeries({
         ...quiet,
         upColor: green, downColor: red, borderUpColor: green, borderDownColor: red,
@@ -209,6 +222,8 @@ function createDailyChart(root, snapshot) {
         for (const [chart, series] of createdLines) chart.removeSeries(series);
         createdLines.length = 0;
         candles.setData(bars.map(({time, open, high, low, close}) => ({time, open, high, low, close})));
+        earningsDividers?.setData(bars.filter(bar => earningsDates.has(bar.time))
+            .map(bar => ({time: bar.time, value: 1})));
         volume.setData(bars.map(bar => ({
             time: bar.time, value: bar.volume, color: (bar.close >= bar.open ? green : red) + "80",
         })));
@@ -289,14 +304,14 @@ function createDailyChart(root, snapshot) {
         }
         // Candle markers stack on busy sessions while the dots show exact fill prices.
         candles.setMarkers(fills.map(fill => {
-            const entry = fill.side === "entry";
-            return {time: fill.date, position: entry ? "belowBar" : "aboveBar",
-                shape: entry ? "arrowUp" : "arrowDown", color: entry ? green : red, text: fill.label};
+            const buy = fill.buy ?? (fill.side === "entry");
+            return {time: fill.date, position: buy ? "belowBar" : "aboveBar",
+                shape: buy ? "arrowUp" : "arrowDown", color: buy ? green : red, text: fill.label};
         }));
         for (const batches of groups.values()) {
             for (const batch of batches) {
-                const {side, selected} = batch[0];
-                const color = side === "entry" ? green : red;
+                const {side, selected, buy = side === "entry"} = batch[0];
+                const color = buy ? green : red;
                 const line = priceChart.addLineSeries({...lineOptions, color, lineVisible: false,
                     pointMarkersVisible: true, pointMarkersRadius: selected ? 6 : 4});
                 line.setData(batch.map(fill => ({time: fill.date, value: fill.price})));
@@ -346,6 +361,9 @@ function createDailyChart(root, snapshot) {
         },
         showRange,
         getDate: () => selectedDate,
+        setEarningsVisible(visible) {
+            earningsDividers?.applyOptions({visible});
+        },
         setTradeOverlay(overlay) {
             tradeOverlay = overlay;
             paintTradeOverlay();
